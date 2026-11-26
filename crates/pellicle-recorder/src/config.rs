@@ -47,7 +47,12 @@ pub struct RecorderConfig {
     pub codec: String,
     /// Quality preset name (e.g. `very_high`).
     pub quality: String,
-    /// NVENC settings over what `quality` implies.
+    /// What the encoder favours: `quality`, `balanced`, `small` (files) or
+    /// `low_gpu`; empty follows `quality` (ultra -> quality, very high ->
+    /// balanced, high and medium -> small).
+    pub priority: String,
+    /// NVENC settings chosen by hand, over the priority's (empty fields keep
+    /// them).
     pub encoder_advanced: EncoderAdvanced,
     /// The recorded audio tracks, in order.
     pub audio_sources: Vec<AudioSource>,
@@ -73,6 +78,7 @@ impl Default for RecorderConfig {
             spill_dir: String::new(),
             codec: "av1".into(),
             quality: "very_high".into(),
+            priority: String::new(),
             encoder_advanced: EncoderAdvanced::default(),
             audio_sources: vec![AudioSource::of("game")],
         }

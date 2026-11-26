@@ -169,7 +169,7 @@ pub fn open_tuned(
     choice: &Choice,
     codec: &str,
     quality: &str,
-    tuning: Option<&crate::encoder::Tuning>,
+    tunings: Option<&[(String, crate::encoder::Tuning)]>,
     fps: u32,
 ) -> Result<Box<dyn Backend>> {
     Ok(match choice {
@@ -181,13 +181,21 @@ pub fn open_tuned(
             cache: HashMap::new(),
             opaque: HashMap::new(),
             codec: codec.into(),
-            tuning: tuning
-                .cloned()
-                .unwrap_or_else(|| crate::encoder::Tuning::for_quality(quality)),
+            tunings: tunings.map(|t| t.to_vec()).unwrap_or_else(|| {
+                vec![(
+                    codec.to_string(),
+                    crate::encoder::Tuning::for_quality(quality),
+                )]
+            }),
+            used: None,
             fps,
         }),
         Choice::Vaapi(node) => Box::new(Vaapi::new(node, codec, quality, fps)?),
     })
+}
+
+fn encoder_name_of(codec: &str) -> &'static str {
+    crate::encoder::encoder_name(codec)
 }
 
 // ---------------------------------------------------------------- NVENC
@@ -213,7 +221,10 @@ struct Nvenc {
     cache: HashMap<i32, CudaCached>,
     opaque: HashMap<u64, Opaque>,
     codec: String,
-    tuning: crate::encoder::Tuning,
+    /// (codec, settings) to try in order when opening the encoder.
+    tunings: Vec<(String, crate::encoder::Tuning)>,
+    /// The entry that opened.
+    used: Option<(String, crate::encoder::Tuning)>,
     fps: u32,
 }
 
@@ -307,6 +318,34 @@ impl Nvenc {
 }
 
 impl Nvenc {
+    /// Open the first of `tunings` this GPU and driver accept (newer tools,
+    /// then AV1 itself, may be missing on older cards).
+    fn open_encoder(&mut self, (w, h): (u32, u32)) -> Result<Encoder> {
+        let mut errors = Vec::new();
+        for (codec, t) in &self.tunings {
+            match Encoder::new(codec, t, w, h, self.fps) {
+                Ok(e) => {
+                    if !errors.is_empty() {
+                        tracing::info!(
+                            "native recorder: {} with {t:?} (not available: {})",
+                            encoder_name_of(codec),
+                            errors.join("; ")
+                        );
+                    }
+                    self.used = Some((codec.clone(), t.clone()));
+                    return Ok(e);
+                }
+                Err(e) => errors.push(format!(
+                    "{} {} {}: {e:#}",
+                    encoder_name_of(codec),
+                    t.preset,
+                    t.tune
+                )),
+            }
+        }
+        anyhow::bail!("no encoder settings work here ({})", errors.join("; "))
+    }
+
     /// Import a Vulkan image's opaque memory as a CUDA array (context pushed).
     fn import_opaque(&self, fd: i32, size: u64, (w, h): (u32, u32)) -> Result<Opaque> {
         let dup = unsafe { libc::dup(fd) };
@@ -416,7 +455,7 @@ impl Backend for Nvenc {
         out: &mut dyn FnMut(Packet),
     ) -> Result<Option<Arc<StreamParams>>> {
         if self.enc.is_none() {
-            let enc = Encoder::new(&self.codec, &self.tuning, f.size.0, f.size.1, self.fps)?;
+            let enc = self.open_encoder(f.size)?;
             self.fresh = Some(Arc::new(enc.params()?));
             self.enc = Some(enc);
         }
@@ -477,9 +516,9 @@ impl Backend for Nvenc {
     }
 
     fn info(&self) -> EncoderInfo {
-        let t = &self.tuning;
+        let (codec, t) = self.used.as_ref().unwrap_or(&self.tunings[0]);
         EncoderInfo {
-            name: crate::encoder::encoder_name(&self.codec).into(),
+            name: crate::encoder::encoder_name(codec).into(),
             preset: t.preset.clone(),
             tune: t.tune.clone(),
             cq: if t.tune == "lossless" { 0 } else { t.cq },
@@ -831,7 +870,7 @@ pub(crate) mod tests {
             .arg(&out)
             .args([
                 "-vf",
-                // Decode by the stream's own colour tags (VA-API: BT.709; NVENC: BT.601).
+                // Decode by the stream's own colour tags (BT.709 on both backends).
                 "select=eq(n\\,15),scale=out_range=full",
                 "-frames:v",
                 "1",
@@ -860,6 +899,32 @@ pub(crate) mod tests {
                 );
             }
         }
+    }
+
+    /// NVENC from shared memory, decoded by the stream's own colour tags:
+    /// the tags must match NVENC's conversion. The first settings are
+    /// invalid, so this also checks the fallback to the next ones.
+    ///   cargo test -p pellicle-recorder nvenc_colour_bars -- --ignored --nocapture
+    #[test]
+    #[ignore]
+    fn nvenc_colour_bars() {
+        let px: &'static [u8] = Box::leak(bars_bgrx().into_boxed_slice());
+        let mut bad = crate::encoder::Tuning::for_quality("ultra");
+        bad.tune = "no-such-tune".into();
+        let good = crate::encoder::Tuning::for_quality("ultra");
+        let tunings = [("hevc".to_string(), bad), ("hevc".to_string(), good)];
+        let mut be = open_tuned(&Choice::Nvenc, "hevc", "ultra", Some(&tunings), 30).unwrap();
+        encode_and_check(
+            &mut *be,
+            || Pixels::Shm {
+                data: px,
+                stride: W * 4,
+            },
+            egl::DRM_FORMAT_XRGB8888,
+            egl::DRM_FORMAT_MOD_INVALID,
+            "nvenc shm",
+        );
+        assert_eq!(be.info().tune, "hq", "fell back to the valid settings");
     }
 
     /// Shared-memory path: BGRx bytes uploaded, converted, encoded.

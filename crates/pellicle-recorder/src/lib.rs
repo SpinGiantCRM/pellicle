@@ -168,6 +168,59 @@ fn token_path(token_file: &Path, multiple: bool) -> PathBuf {
     token_file.with_file_name(name)
 }
 
+/// The encoder priority this config asks for (`lossless`: reference
+/// captures for the encoder study).
+fn priority_of_cfg(cfg: &RecorderConfig) -> String {
+    if cfg.quality == "lossless" {
+        return "lossless".into();
+    }
+    encoder::priority_of(&cfg.priority, &cfg.quality).into()
+}
+
+/// NVENC settings to try, best first: the priority's list (then HEVC for
+/// GPUs without AV1), or exactly what was chosen by hand.
+fn nvenc_settings(cfg: &RecorderConfig) -> Vec<(String, encoder::Tuning)> {
+    let p = priority_of_cfg(cfg);
+    if p == "lossless" {
+        return vec![("hevc".into(), encoder::Tuning::for_quality("lossless"))];
+    }
+    if let Some(t) = tuning_of(cfg) {
+        return vec![(cfg.codec.clone(), t)];
+    }
+    // "HEVC 10-bit" (and HDR, until HDR capture exists): 10-bit encodes of
+    // the 8-bit picture, where the GPU can.
+    let ten_bit = matches!(cfg.codec.as_str(), "hevc_10bit" | "hevc_hdr");
+    let mut v: Vec<(String, encoder::Tuning)> = encoder::tunings_for(&p, &cfg.codec)
+        .into_iter()
+        .map(|t| (cfg.codec.clone(), t))
+        .collect();
+    if ten_bit {
+        let n = v.len();
+        for (_, t) in v.iter_mut().take(n.saturating_sub(1)) {
+            t.high_bit_depth = true;
+        }
+    }
+    if encoder::encoder_name(&cfg.codec) == "av1_nvenc" {
+        v.extend(
+            encoder::tunings_for(&p, "hevc")
+                .into_iter()
+                .map(|t| ("hevc".to_string(), t)),
+        );
+    }
+    v
+}
+
+/// VA-API's quality level for the priority (it has no presets or tools).
+fn vaapi_quality(cfg: &RecorderConfig) -> String {
+    match priority_of_cfg(cfg).as_str() {
+        "quality" => "ultra",
+        "small" => "high",
+        "lossless" => "ultra",
+        _ => "very_high",
+    }
+    .into()
+}
+
 /// NVENC settings: the quality's, with any chosen by hand on top (`None`
 /// when nothing was chosen).
 fn tuning_of(cfg: &RecorderConfig) -> Option<encoder::Tuning> {
@@ -175,7 +228,7 @@ fn tuning_of(cfg: &RecorderConfig) -> Option<encoder::Tuning> {
     if *a == Default::default() {
         return None;
     }
-    let mut t = encoder::Tuning::for_quality(&cfg.quality);
+    let mut t = encoder::tunings_for(&priority_of_cfg(cfg), &cfg.codec).remove(0);
     if !a.preset.is_empty() {
         t.preset = a.preset.clone();
     }
@@ -337,7 +390,7 @@ impl NativeReplay {
         let (stop_tx, stop_rx) = pipewire::channel::channel::<()>();
         let settings = Settings {
             codec: cfg.codec.clone(),
-            quality: cfg.quality.clone(),
+            quality: vaapi_quality(cfg),
             fps: cfg.fps.max(1),
             audio_sources: cfg.sources(),
             game_mode: cfg.native_source != "screen",
@@ -351,7 +404,8 @@ impl NativeReplay {
             },
             clock,
             carry_slot,
-            tuning: tuning_of(cfg),
+            tuning: Some(nvenc_settings(cfg)),
+            gop_us: encoder::gop_us(&priority_of_cfg(cfg)),
         };
         let sh = shared.clone();
         let ev = events.clone();

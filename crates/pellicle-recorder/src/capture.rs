@@ -134,11 +134,12 @@ impl Shared {
 /// Whether a picture at `at` must be a keyframe, given the last one at
 /// `last`. With several monitors keyframes fall on the same whole seconds of
 /// the shared clock for every track, so a save can start them together.
-fn key_due(last: Option<i64>, at: i64, aligned: bool) -> bool {
+fn key_due(last: Option<i64>, at: i64, aligned: bool, gop: i64) -> bool {
+    let gop = if gop > 0 { gop } else { KEYFRAME_US };
     match last {
         None => true,
-        Some(k) if aligned => at.div_euclid(KEYFRAME_US) != k.div_euclid(KEYFRAME_US),
-        Some(k) => at - k >= KEYFRAME_US,
+        Some(k) if aligned => at.div_euclid(gop) != k.div_euclid(gop),
+        Some(k) => at - k >= gop,
     }
 }
 
@@ -164,7 +165,9 @@ pub struct Settings {
     /// and the gap is filled from it, so the grid has no hole.
     pub carry_slot: Option<i64>,
     /// NVENC settings (`None`: what the quality setting implies).
-    pub tuning: Option<crate::encoder::Tuning>,
+    pub tuning: Option<Vec<(String, crate::encoder::Tuning)>>,
+    /// Keyframe interval (µs).
+    pub gop_us: i64,
     /// Window mode: which window to record.
     pub window: crate::window::Target,
 }
@@ -848,7 +851,7 @@ impl Pipeline {
                 .fetch_add((n - next).max(0) as u64, Ordering::Relaxed);
             for k in next..n {
                 let at = slot_time(origin, k);
-                let key = multi && key_due(last_key, at, true);
+                let key = multi && key_due(last_key, at, true, self.settings.gop_us);
                 self.backends[0].repeat(at, key, &mut push)?;
                 if key {
                     last_key = Some(at);
@@ -856,7 +859,7 @@ impl Pipeline {
             }
         }
         let at = slot_time(origin, n);
-        let force = key_due(last_key, at, multi);
+        let force = key_due(last_key, at, multi, self.settings.gop_us);
         let f = backend::Frame {
             size,
             fourcc,
@@ -944,7 +947,7 @@ impl Pipeline {
         let mut at = 0;
         for k in next..=upto {
             at = origin + k * 1_000_000 / fps;
-            let key = key_due(last_key, at, self.multi);
+            let key = key_due(last_key, at, self.multi, self.settings.gop_us);
             self.backends[0].repeat(at, key, &mut push)?;
             if key {
                 last_key = Some(at);
@@ -1034,7 +1037,7 @@ fn open_backends(settings: &Settings) -> Result<Vec<Box<dyn Backend>>> {
             &c,
             &settings.codec,
             &settings.quality,
-            settings.tuning.as_ref(),
+            settings.tuning.as_deref(),
             settings.fps,
         ) {
             Ok(b) => backends.push(b),
@@ -1542,16 +1545,16 @@ pub(crate) mod tests {
     #[test]
     fn keyframes_fall_on_shared_seconds_with_several_monitors() {
         // One monitor: a keyframe a second after the last.
-        assert!(key_due(None, 5, false));
-        assert!(!key_due(Some(400_000), 1_300_000, false));
-        assert!(key_due(Some(400_000), 1_400_000, false));
+        assert!(key_due(None, 5, false, KEYFRAME_US));
+        assert!(!key_due(Some(400_000), 1_300_000, false, KEYFRAME_US));
+        assert!(key_due(Some(400_000), 1_400_000, false, KEYFRAME_US));
         // Several: on each new whole second, whatever the grid's offset, so
         // two tracks 7 ms apart key the same second.
         for offset in [0, 7_000] {
             let keys: Vec<i64> = (0..120)
                 .scan(None, |last, n| {
                     let at = offset + n * 1_000_000 / 30;
-                    let k = key_due(*last, at, true);
+                    let k = key_due(*last, at, true, KEYFRAME_US);
                     if k {
                         *last = Some(at);
                     }
@@ -1584,6 +1587,7 @@ pub(crate) mod tests {
             clock: None,
             carry_slot: None,
             tuning: None,
+            gop_us: KEYFRAME_US,
         };
         let be = backend::open(choice, "hevc", "ultra", 30).unwrap();
         let game_cfg = Arc::new(Mutex::new(game::ServerConfig::default()));
@@ -1879,6 +1883,7 @@ pub(crate) mod tests {
             clock: None,
             carry_slot: None,
             tuning: None,
+            gop_us: KEYFRAME_US,
         };
         let be = backend::open(&choice, &settings.codec, "ultra", settings.fps).unwrap();
         let game_cfg = Arc::new(Mutex::new(game::ServerConfig::default()));
@@ -2176,6 +2181,7 @@ pub(crate) mod tests {
             clock: None,
             carry_slot: None,
             tuning: None,
+            gop_us: KEYFRAME_US,
         };
         let choice = backend::candidates("auto", None).unwrap().remove(0);
         let be = backend::open(&choice, "hevc", "ultra", 30).unwrap();
@@ -2272,6 +2278,7 @@ pub(crate) mod tests {
             clock: None,
             carry_slot: None,
             tuning: None,
+            gop_us: KEYFRAME_US,
         };
         let start = Instant::now();
         let mut pipes: Vec<Pipeline> = picks
@@ -2471,6 +2478,7 @@ pub(crate) mod tests {
                 clock: None,
                 carry_slot: None,
                 tuning: None,
+                gop_us: KEYFRAME_US,
             };
             let sock = std::os::unix::net::UnixStream::connect(format!("{runtime}/pipewire-0"))
                 .expect("session PipeWire");
@@ -2562,6 +2570,7 @@ pub(crate) mod tests {
             clock: None,
             carry_slot: None,
             tuning: None,
+            gop_us: KEYFRAME_US,
         };
         let target = settings.window.clone();
         let backends = open_backends(&settings).unwrap();

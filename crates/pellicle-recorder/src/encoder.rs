@@ -41,7 +41,8 @@ pub struct Tuning {
     pub lookahead: u32,
     /// `disabled`, `qres` or `fullres`.
     pub multipass: String,
-    /// Encode 8-bit input as 10-bit (AV1: `highbitdepth`; HEVC: `main10`).
+    /// Encode 8-bit input as 10-bit (`highbitdepth`; HEVC's `main10`
+    /// profile alone only relabels 8-bit samples).
     pub high_bit_depth: bool,
 }
 
@@ -80,15 +81,78 @@ impl Tuning {
             ("rc-lookahead", self.lookahead.to_string()),
             ("multipass", self.multipass.clone()),
         ]);
-        if self.high_bit_depth {
-            if encoder_name(codec) == "av1_nvenc" {
-                o.push(("highbitdepth", "1".into()));
-            } else {
-                o.push(("profile", "main10".into()));
-            }
+        if self.high_bit_depth && encoder_name(codec) != "h264_nvenc" {
+            o.push(("highbitdepth", "1".into()));
         }
         o
     }
+}
+
+/// The encoder priority for a config: `quality`, `balanced`, `small` or
+/// `low_gpu`, or (empty) what the old quality name meant.
+pub fn priority_of(priority: &str, quality: &str) -> &'static str {
+    match priority {
+        "quality" => "quality",
+        "small" => "small",
+        "low_gpu" => "low_gpu",
+        "balanced" => "balanced",
+        _ => match quality {
+            "ultra" => "quality",
+            "high" | "medium" => "small",
+            _ => "balanced",
+        },
+    }
+}
+
+/// Keyframe interval for a priority (the encoder study: a 2 s GOP is 9%
+/// smaller than 1 s; saves cut on keyframes, so at most a GOP extra).
+pub fn gop_us(priority: &str) -> i64 {
+    match priority {
+        "low_gpu" | "quality" | "balanced" | "small" => 2_000_000,
+        _ => 1_000_000,
+    }
+}
+
+/// A priority's NVENC settings, best first: each later entry drops a tool
+/// an older GPU or driver may lack (10-bit, multipass, lookahead, AQ), so
+/// opening falls down the list until one works. Levels from the encoder
+/// study (`docs/perf/encoder-study.md`); HEVC's CQ scale runs 2 lower.
+pub fn tunings_for(priority: &str, codec: &str) -> Vec<Tuning> {
+    let hevc = encoder_name(codec) != "av1_nvenc";
+    let cq = |av1: u32| if hevc { av1 - 2 } else { av1 };
+    let t = |preset: &str, tune: &str, cq: u32, la: u32, mp: &str, hbd: bool, taq: bool| Tuning {
+        preset: preset.into(),
+        tune: tune.into(),
+        cq,
+        spatial_aq: false,
+        temporal_aq: taq,
+        lookahead: la,
+        multipass: mp.into(),
+        high_bit_depth: hbd && encoder_name(codec) != "h264_nvenc",
+    };
+    let mut v = match priority {
+        "quality" => vec![
+            t("p6", "hq", cq(20), 8, "qres", true, true),
+            t("p6", "hq", cq(20), 8, "qres", false, false),
+            t("p5", "hq", cq(20), 0, "disabled", false, false),
+        ],
+        "small" => vec![
+            t("p5", "hq", cq(29), 8, "qres", true, false),
+            t("p5", "hq", cq(29), 8, "disabled", false, false),
+            t("p5", "hq", cq(29), 0, "disabled", false, false),
+        ],
+        "low_gpu" => vec![
+            t("p1", "ll", cq(25), 0, "disabled", false, false),
+            t("p1", "hq", cq(25), 0, "disabled", false, false),
+        ],
+        _ => vec![
+            t("p5", "hq", cq(25), 8, "disabled", true, false),
+            t("p5", "hq", cq(25), 8, "disabled", false, false),
+            t("p5", "hq", cq(25), 0, "disabled", false, false),
+        ],
+    };
+    v.dedup();
+    v
 }
 
 /// Constant-quality level for a Clipfall quality setting (lower is better).
@@ -243,6 +307,13 @@ impl Encoder {
             // target or cap (FFmpeg's default `b` would otherwise apply).
             (*ctx).bit_rate = 0;
             (*ctx).rc_max_rate = 0;
+            // BT.709 limited range. NVENC's own RGB -> YUV conversion follows
+            // the matrix tagged here (untagged it uses BT.601, which players
+            // that assume BT.709 for HD showed with shifted colours).
+            (*ctx).colorspace = ff::AVColorSpace::AVCOL_SPC_BT709;
+            (*ctx).color_range = ff::AVColorRange::AVCOL_RANGE_MPEG;
+            (*ctx).color_primaries = ff::AVColorPrimaries::AVCOL_PRI_BT709;
+            (*ctx).color_trc = ff::AVColorTransferCharacteristic::AVCOL_TRC_BT709;
             let mut o = ptr::null_mut();
             for (k, v) in tuning.options(codec) {
                 let (k, v) = (CString::new(k)?, CString::new(v)?);
@@ -569,6 +640,28 @@ mod tuning_tests {
     }
 
     #[test]
+    fn priorities_and_their_fallbacks() {
+        assert_eq!(priority_of("", "ultra"), "quality");
+        assert_eq!(priority_of("", "very_high"), "balanced");
+        assert_eq!(priority_of("", "medium"), "small");
+        assert_eq!(priority_of("low_gpu", "ultra"), "low_gpu");
+        for p in ["quality", "balanced", "small", "low_gpu"] {
+            let av1 = tunings_for(p, "av1");
+            assert!(av1.len() >= 2, "{p}: a fallback");
+            // The last entry uses nothing an older GPU may lack.
+            let last = av1.last().unwrap();
+            assert!(!last.high_bit_depth && last.multipass == "disabled" && last.lookahead == 0);
+            assert!(!last.spatial_aq && !last.temporal_aq);
+            // HEVC: CQ two lower; H.264 has no 10-bit here.
+            let hevc = tunings_for(p, "hevc");
+            assert_eq!(hevc[0].cq + 2, av1[0].cq);
+            assert!(tunings_for(p, "h264").iter().all(|t| !t.high_bit_depth));
+        }
+        assert!(tunings_for("small", "av1")[0].cq > tunings_for("quality", "av1")[0].cq);
+        assert_eq!(gop_us("balanced"), 2_000_000);
+    }
+
+    #[test]
     fn lossless_and_high_bit_depth() {
         let o = Tuning::for_quality("lossless").options("hevc");
         assert_eq!(get(&o, "tune"), Some("lossless"));
@@ -576,6 +669,7 @@ mod tuning_tests {
         let mut t = Tuning::for_quality("high");
         t.high_bit_depth = true;
         assert_eq!(get(&t.options("av1"), "highbitdepth"), Some("1"));
-        assert_eq!(get(&t.options("hevc"), "profile"), Some("main10"));
+        assert_eq!(get(&t.options("hevc"), "highbitdepth"), Some("1"));
+        assert_eq!(get(&t.options("h264"), "highbitdepth"), None);
     }
 }
