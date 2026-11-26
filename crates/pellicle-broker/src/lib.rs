@@ -58,17 +58,18 @@ impl<S: stream::Sink> stream::Sink for Demanded<S> {
     fn format(&mut self, info: Option<&stream::FormatInfo>) {
         self.sink.format(info)
     }
-    fn frame(&mut self, f: &stream::Frame<'_>) -> Result<()> {
+    fn wants(&mut self, arrived: Instant) -> bool {
         let take = match self.demand {
             Demand::Every => true,
             Demand::MaxRate(hz) => self
                 .last
-                .is_none_or(|t| (f.arrived - t).as_secs_f64() >= 0.9 / hz.max(1) as f64),
-            Demand::LatestOnRequest => std::mem::take(&mut self.pulled),
+                .is_none_or(|t| (arrived - t).as_secs_f64() >= 0.9 / hz.max(1) as f64),
+            Demand::LatestOnRequest => self.pulled,
         };
-        if !take {
-            return Ok(());
-        }
+        take && self.sink.wants(arrived)
+    }
+    fn frame(&mut self, f: &stream::Frame<'_>) -> Result<()> {
+        self.pulled = false;
         self.last = Some(f.arrived);
         self.sink.frame(f)
     }

@@ -323,6 +323,12 @@ pub enum Invalidate {
 pub trait Sink {
     /// The format settled (`Some`) or was cleared (`None`).
     fn format(&mut self, _info: Option<&FormatInfo>) {}
+    /// Whether the sink will use a frame that arrived now. Asked before any
+    /// sync wait or mapping, so a frame nobody wants costs nothing more than
+    /// going back to the compositor. Default: every frame.
+    fn wants(&mut self, _arrived: Instant) -> bool {
+        true
+    }
     /// A frame. Returning an error stops the stream.
     fn frame(&mut self, frame: &Frame<'_>) -> Result<()>;
     fn invalidate(&mut self, _why: Invalidate) {}
@@ -341,6 +347,8 @@ pub struct Stats {
     pub frames: u64,
     /// Buffers requeued unused because a newer one was queued.
     pub drained: u64,
+    /// Buffers requeued unused because the sink didn't want them.
+    pub skipped: u64,
     /// Buffers the producer numbered but never delivered.
     pub sequence_gaps: u64,
     pub corrupt: u64,
@@ -621,11 +629,29 @@ impl<S: Sink> State<S> {
     }
 }
 
-fn descriptors(buf: &mut RawBuf) -> Vec<(u32, i32)> {
-    buf.datas()
-        .iter()
-        .map(|d| (d.type_().as_raw(), d.fd()))
-        .collect()
+/// (data type, fd) of a buffer's first blocks, without allocating.
+struct Descriptors {
+    items: [(u32, i32); 4],
+    len: usize,
+}
+
+impl std::ops::Deref for Descriptors {
+    type Target = [(u32, i32)];
+    fn deref(&self) -> &Self::Target {
+        &self.items[..self.len]
+    }
+}
+
+fn descriptors(buf: &mut RawBuf) -> Descriptors {
+    let mut d = Descriptors {
+        items: [(0, -1); 4],
+        len: 0,
+    };
+    for data in buf.datas().iter().take(4) {
+        d.items[d.len] = (data.type_().as_raw(), data.fd());
+        d.len += 1;
+    }
+    d
 }
 
 fn damage(buf: &RawBuf) -> Option<Vec<Rect>> {
@@ -1153,6 +1179,11 @@ fn handle<S: Sink>(s: &mut State<S>, mut buf: RawBuf, stream: &pw::stream::Strea
     }
     if discont(&buf) {
         s.invalidate(Invalidate::Discont);
+    }
+    if !s.sink.wants(Instant::now()) {
+        s.stats.skipped += 1;
+        s.discard(buf, stream);
+        return;
     }
     if let Err(e) = s.deliver(buf, stream) {
         s.fail(format!("{e:#}"));

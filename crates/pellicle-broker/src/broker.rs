@@ -32,6 +32,8 @@ pub const MAX_HELD: usize = 2;
 pub const HOLD_TIMEOUT: Duration = Duration::from_millis(250);
 /// Frames a client may hold at once before it misses frames.
 const MAX_OUTSTANDING: usize = 2;
+/// Most compositor buffers whose fds the broker keeps (pools are 2-32).
+const MAX_SLOTS: usize = 32;
 const STRIKES: u32 = 3;
 const CONSENT_TIMEOUT: Duration = Duration::from_secs(60);
 
@@ -105,12 +107,18 @@ pub struct Broker {
     releases: Vec<HoldId>,
     seq: u64,
     dropped_no_hold: u64,
+    /// Reused per frame (no allocation on the frame path).
+    recipients: Vec<u64>,
 }
 
-fn epoll_add(epoll: RawFd, fd: RawFd) {
+/// epoll tokens: client ids count up from 1; these two are reserved.
+const LISTENER: u64 = u64::MAX;
+const WAKE: u64 = u64::MAX - 1;
+
+fn epoll_add(epoll: RawFd, fd: RawFd, token: u64) {
     let mut ev = libc::epoll_event {
         events: libc::EPOLLIN as u32,
-        u64: fd as u64,
+        u64: token,
     };
     // SAFETY: valid epoll fd and event struct; failures are harmless (the
     // fd then only gets serviced on the next tick).
@@ -162,8 +170,8 @@ impl Broker {
                 <OwnedFd as std::os::fd::FromRawFd>::from_raw_fd(pipe[1]),
             )
         };
-        epoll_add(epoll.as_raw_fd(), listener.as_raw_fd());
-        epoll_add(epoll.as_raw_fd(), wake_read.as_raw_fd());
+        epoll_add(epoll.as_raw_fd(), listener.as_raw_fd(), LISTENER);
+        epoll_add(epoll.as_raw_fd(), wake_read.as_raw_fd(), WAKE);
         let (consent_tx, consent_rx) = mpsc::channel();
         Ok(Self {
             listener,
@@ -187,6 +195,7 @@ impl Broker {
             releases: Vec::new(),
             seq: 0,
             dropped_no_hold: 0,
+            recipients: Vec::with_capacity(8),
         })
     }
 
@@ -335,16 +344,41 @@ impl Broker {
 
     /// Accept, read and time out everything that's ready. Never blocks.
     fn service(&mut self) {
-        let mut drain = [0u8; 64];
-        // SAFETY: reading into a local buffer from our own non-blocking pipe.
-        while unsafe {
-            libc::read(
-                self.wake_read.as_raw_fd(),
-                drain.as_mut_ptr() as *mut libc::c_void,
-                drain.len(),
+        // epoll says which fds are ready: only those are touched, once each
+        // (level-triggered, so anything left over wakes the loop again).
+        let mut events = [libc::epoll_event { events: 0, u64: 0 }; 16];
+        // SAFETY: valid epoll fd, output array of the stated length, no wait.
+        let n = unsafe {
+            libc::epoll_wait(
+                self.epoll.as_raw_fd(),
+                events.as_mut_ptr(),
+                events.len() as i32,
+                0,
             )
-        } > 0
-        {}
+        };
+        for ev in &events[..n.max(0) as usize] {
+            match ev.u64 {
+                LISTENER => self.accept_clients(),
+                WAKE => self.consent_answers(),
+                id => self.read_client(id),
+            }
+        }
+        self.expire_holds();
+    }
+
+    fn read_client(&mut self, id: u64) {
+        let Some(c) = self.clients.get(&id) else {
+            return;
+        };
+        match proto::recv(c.fd.as_raw_fd()) {
+            Ok(Received::Msg(m, _fds)) => self.on_msg(id, m),
+            Ok(Received::Unknown) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
+            Ok(Received::Closed) | Err(_) => self.drop_client(id),
+        }
+    }
+
+    fn accept_clients(&mut self) {
         while let Ok(fd) = proto::accept(self.listener.as_raw_fd()) {
             let Ok((pid, uid)) = proto::peer(fd.as_raw_fd()) else {
                 continue;
@@ -353,9 +387,9 @@ impl Broker {
             if uid != unsafe { libc::getuid() } {
                 continue;
             }
-            epoll_add(self.epoll.as_raw_fd(), fd.as_raw_fd());
             let id = self.next_client;
             self.next_client += 1;
+            epoll_add(self.epoll.as_raw_fd(), fd.as_raw_fd(), id);
             self.clients.insert(
                 id,
                 Client {
@@ -374,25 +408,22 @@ impl Broker {
                     close: false,
                 },
             );
+            // Its Hello is usually already queued: no need to wait a wake-up.
+            self.read_client(id);
         }
-        let ids: Vec<u64> = self.clients.keys().copied().collect();
-        for id in ids {
-            while let Some(c) = self.clients.get(&id) {
-                match proto::recv(c.fd.as_raw_fd()) {
-                    Ok(Received::Msg(m, _fds)) => self.on_msg(id, m),
-                    Ok(Received::Unknown) => {}
-                    Ok(Received::Closed) => {
-                        self.drop_client(id);
-                        break;
-                    }
-                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
-                    Err(_) => {
-                        self.drop_client(id);
-                        break;
-                    }
-                }
-            }
-        }
+    }
+
+    fn consent_answers(&mut self) {
+        let mut drain = [0u8; 64];
+        // SAFETY: reading into a local buffer from our own non-blocking pipe.
+        while unsafe {
+            libc::read(
+                self.wake_read.as_raw_fd(),
+                drain.as_mut_ptr() as *mut libc::c_void,
+                drain.len(),
+            )
+        } > 0
+        {}
         while let Ok((id, who, answer)) = self.consent_rx.try_recv() {
             self.asking.remove(&who);
             // Remember the answer even if the app stopped waiting for it.
@@ -413,6 +444,12 @@ impl Broker {
             for id in waiting {
                 self.answer(id, &who, &answer);
             }
+        }
+    }
+
+    fn expire_holds(&mut self) {
+        if self.pending.is_empty() && !self.clients.values().any(|c| c.close) {
+            return;
         }
         let now = Instant::now();
         let late: Vec<(HoldId, Vec<u64>)> = self
@@ -668,6 +705,22 @@ impl Broker {
         true
     }
 
+    /// Keep at most [`MAX_SLOTS`] buffers' fds (a compositor that keeps
+    /// allocating new buffers must not grow the broker without bound).
+    fn evict_slots(&mut self) {
+        while self.slots.len() >= MAX_SLOTS {
+            let busy: HashSet<u32> = self.pending.values().map(|p| p.slot).collect();
+            let Some(&old) = self.slots.keys().find(|k| !busy.contains(k)) else {
+                return;
+            };
+            self.slots.remove(&old);
+            for c in self.clients.values_mut() {
+                c.has_slots.remove(&old);
+            }
+            self.broadcast(&Msg::Forget { slot: old });
+        }
+    }
+
     fn wants(c: &Client, now: Instant) -> bool {
         if c.phase != Phase::Active || c.outstanding >= MAX_OUTSTANDING {
             return false;
@@ -698,6 +751,9 @@ struct Shared(std::rc::Rc<std::cell::RefCell<Broker>>);
 impl stream::Sink for Shared {
     fn format(&mut self, info: Option<&stream::FormatInfo>) {
         self.0.borrow_mut().format(info)
+    }
+    fn wants(&mut self, arrived: Instant) -> bool {
+        self.0.borrow_mut().wants(arrived)
     }
     fn frame(&mut self, f: &stream::Frame<'_>) -> Result<()> {
         self.0.borrow_mut().frame(f)
@@ -838,6 +894,25 @@ impl Broker {
 }
 
 impl stream::Sink for Broker {
+    fn wants(&mut self, arrived: Instant) -> bool {
+        if self.clients.values().any(|c| Self::wants(c, arrived)) {
+            return true;
+        }
+        // Nobody takes it: count it for the clients that missed it.
+        for c in self.clients.values_mut() {
+            if c.phase == Phase::Active
+                && c.outstanding >= MAX_OUTSTANDING
+                && !matches!(
+                    c.hello.as_ref().map(|h| h.demand),
+                    Some(Demand::LatestOnRequest)
+                )
+            {
+                c.missed += 1;
+            }
+        }
+        false
+    }
+
     fn format(&mut self, info: Option<&stream::FormatInfo>) {
         self.slots.clear();
         self.pending.clear();
@@ -877,42 +952,43 @@ impl stream::Sink for Broker {
     fn frame(&mut self, f: &stream::Frame<'_>) -> Result<()> {
         self.seq += 1;
         let now = Instant::now();
-        let recipients: Vec<u64> = self
-            .clients
-            .iter_mut()
-            .filter_map(|(id, c)| {
-                if Self::wants(c, now) {
-                    Some(*id)
-                } else {
-                    if c.phase == Phase::Active
-                        && c.outstanding >= MAX_OUTSTANDING
-                        && !matches!(
-                            c.hello.as_ref().map(|h| h.demand),
-                            Some(Demand::LatestOnRequest)
-                        )
-                    {
-                        c.missed += 1;
-                    }
-                    None
+        let mut recipients = std::mem::take(&mut self.recipients);
+        recipients.clear();
+        recipients.extend(self.clients.iter_mut().filter_map(|(id, c)| {
+            if Self::wants(c, now) {
+                Some(*id)
+            } else {
+                if c.phase == Phase::Active
+                    && c.outstanding >= MAX_OUTSTANDING
+                    && !matches!(
+                        c.hello.as_ref().map(|h| h.demand),
+                        Some(Demand::LatestOnRequest)
+                    )
+                {
+                    c.missed += 1;
                 }
-            })
-            .collect();
+                None
+            }
+        }));
         if recipients.is_empty() || f.planes.is_empty() {
+            self.recipients = recipients;
             return Ok(());
         }
         let Some(hold) = f.hold() else {
             self.dropped_no_hold += 1;
-            for id in recipients {
-                if let Some(c) = self.clients.get_mut(&id) {
+            for id in &recipients {
+                if let Some(c) = self.clients.get_mut(id) {
                     c.missed += 1;
                 }
             }
+            self.recipients = recipients;
             return Ok(());
         };
         let buffer = f.buffer.unwrap_or(BufferId { dev: 0, ino: 0 });
         let slot = match self.slots.iter().find(|(_, s)| s.id == buffer) {
             Some((n, _)) => *n,
             None => {
+                self.evict_slots();
                 let n = self.next_slot;
                 self.next_slot = self.next_slot.wrapping_add(1);
                 let fds = f
@@ -942,11 +1018,12 @@ impl stream::Sink for Broker {
         };
         let mut refs = BTreeSet::new();
         let pts = f.pts_ns.unwrap_or(0);
-        for id in recipients {
+        for &id in &recipients {
             if self.deliver(id, slot, self.seq, pts, false) {
                 refs.insert(id);
             }
         }
+        self.recipients = recipients;
         if refs.is_empty() {
             self.releases.push(hold);
         } else {
@@ -1331,6 +1408,55 @@ mod tests {
             (sink.frames, sink.size, sink.planes),
             (1, Some((64, 32)), 1)
         );
+    }
+
+    /// Per-frame cost of the broker's own work: dispatch to two clients
+    /// (every-frame and pull), then release and service. Clients run in the
+    /// same thread so every frame is delivered and released; only the
+    /// broker's calls are timed. No GPU, no compositor.
+    ///   cargo test -p pellicle-broker --release bench_dispatch -- --ignored --nocapture
+    #[test]
+    #[ignore]
+    fn bench_dispatch() {
+        let mut s = setup("bench");
+        let every = client(&s, Demand::Every);
+        let pull = client(&s, Demand::LatestOnRequest);
+        s.broker.service();
+        next(&every);
+        next(&pull);
+        s.broker.key = Some(Key {
+            cursor: Cursor::Hidden,
+        });
+        let info = info();
+        s.broker.format(Some(&info));
+        next(&every);
+        next(&pull);
+        let mems: Vec<OwnedFd> = (0..4).map(|_| memfd()).collect();
+        let n = 20_000u64;
+        let mut broker_time = Duration::ZERO;
+        for i in 0..n {
+            proto::send(pull.as_raw_fd(), &Msg::Pull, &[]).unwrap();
+            let t = Instant::now();
+            s.broker.service();
+            let wanted = stream::Sink::wants(&mut s.broker, Instant::now());
+            assert!(wanted);
+            assert!(feed(&mut s.broker, &info, &mems[(i % 4) as usize], i));
+            broker_time += t.elapsed();
+            for fd in [&every, &pull] {
+                let (slot, seq) = loop {
+                    if let (Msg::Frame { slot, seq, .. }, _) = next(fd) {
+                        break (slot, seq);
+                    }
+                };
+                proto::send(fd.as_raw_fd(), &Msg::Release { slot, seq }, &[]).unwrap();
+            }
+            let t = Instant::now();
+            s.broker.service();
+            assert_eq!(s.broker.take_releases(), vec![HoldId(i)]);
+            broker_time += t.elapsed();
+        }
+        let per = broker_time.as_secs_f64() * 1e6 / n as f64;
+        println!("broker: {per:.2} us of broker work per frame shared with 2 clients");
     }
 
     #[test]
