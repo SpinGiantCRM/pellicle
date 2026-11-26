@@ -15,6 +15,7 @@ pellicle-gamecap = { path = "crates/pellicle-gamecap" }
 pellicle-recorder = { path = "crates/pellicle-recorder" }
 pellicle-quirks = { path = "crates/pellicle-quirks" }
 pellicle-capture = { path = "crates/pellicle-capture" }
+pellicle-broker = { path = "crates/pellicle-broker" }
 
 anyhow = "1"
 thiserror = "2"

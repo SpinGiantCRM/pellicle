@@ -244,6 +244,53 @@ pub struct Frame<'a> {
     hold_flag: &'a std::cell::Cell<bool>,
 }
 
+impl<'a> Frame<'a> {
+    /// A frame that did not come from [`run`] (e.g. one received from the
+    /// pellicle broker), so one [`Sink`] serves both. It cannot be held.
+    #[allow(clippy::too_many_arguments)]
+    pub fn external(
+        info: &'a FormatInfo,
+        planes: Vec<Plane<'a>>,
+        pts_ns: Option<i64>,
+        seq: Option<u64>,
+        buffer: Option<BufferId>,
+        sync: SyncKind,
+        sync_wait: Duration,
+        arrived: Instant,
+        no_hold: &'a std::cell::Cell<bool>,
+    ) -> Self {
+        Self {
+            info,
+            planes,
+            shm: None,
+            shm_layout: None,
+            pts_ns,
+            seq,
+            crop: None,
+            damage: None,
+            buffer,
+            sync,
+            sync_wait,
+            arrived,
+            hold_id: HoldId(0),
+            hold_allowed: false,
+            hold_flag: no_hold,
+        }
+    }
+}
+
+impl<'a> Frame<'a> {
+    /// Make an external frame holdable, as frames from [`run`] are (for
+    /// testing sinks without a compositor).
+    #[doc(hidden)]
+    pub fn holdable(mut self, id: HoldId, flag: &'a std::cell::Cell<bool>) -> Self {
+        self.hold_id = id;
+        self.hold_allowed = true;
+        self.hold_flag = flag;
+        self
+    }
+}
+
 impl Frame<'_> {
     /// Keep this buffer after [`Sink::frame`] returns (e.g. to share it with
     /// another process). It goes back to the compositor when
