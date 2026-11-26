@@ -799,6 +799,20 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f38d5652c16fde515bb1ecef450ab0f6a219d619a7274976324d5e377f7dceba"
 
 [[package]]
+name = "pellicle-capture"
+version = "0.1.0-dev"
+dependencies = [
+ "anyhow",
+ "libc",
+ "pellicle-quirks",
+ "pipewire",
+ "rustix",
+ "wayland-client",
+ "wayland-protocols",
+ "zbus 5.19.0",
+]
+
+[[package]]
 name = "pellicle-gamecap"
 version = "0.1.0-dev"
 dependencies = [

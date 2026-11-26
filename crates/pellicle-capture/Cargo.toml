@@ -1,0 +1,25 @@
+[package]
+name = "pellicle-capture"
+description = "Screen capture through xdg-desktop-portal and PipeWire: portal sessions, restore tokens, output matching, DMA-BUF frames with their sync, no GPU stack"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+libc.workspace = true
+pellicle-quirks.workspace = true
+pipewire = { version = "0.10.1", features = ["v0_3_65"] }
+rustix = { version = "1.1", features = ["fs"] }
+wayland-client = "0.31.15"
+wayland-protocols = { version = "0.32.13", features = ["client", "unstable"] }
+zbus = { version = "5.19", default-features = false, features = ["blocking-api", "async-io"] }
+
+[lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+
+[lints.clippy]
+undocumented_unsafe_blocks = "deny"
