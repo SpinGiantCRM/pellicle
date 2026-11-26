@@ -863,6 +863,7 @@ dependencies = [
  "ffmpeg-sys-next",
  "libc",
  "libloading 0.9.1",
+ "pellicle-capture",
  "pellicle-gamecap",
  "pipewire",
  "tempfile",
