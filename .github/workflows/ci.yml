@@ -30,10 +30,6 @@ jobs:
         if: matrix.toolchain == 'stable'
         run: cargo fmt --all --check
       - name: Clippy
-        if: matrix.toolchain == 'stable'
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
-      - name: Build (oldest supported Rust)
-        if: matrix.toolchain != 'stable'
-        run: cargo build --workspace --all-targets --locked
       - name: Test
         run: dbus-run-session -- cargo test --workspace --locked

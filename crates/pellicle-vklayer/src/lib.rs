@@ -248,6 +248,9 @@ unsafe extern "system" fn get_device_proc_addr(
 
 // ------------------------------------------------------------ instance
 
+// Clippy 1.95 wants the loader-chain walk rewritten; it stays as Clipfall has it
+// until a real Steam session is confirmed to record (then simplify).
+#[allow(clippy::nonminimal_bool)]
 unsafe extern "system" fn create_instance(
     info: *const vk::InstanceCreateInfo<'_>,
     alloc: *const vk::AllocationCallbacks<'_>,
@@ -326,6 +329,9 @@ unsafe extern "system" fn destroy_instance(
 
 // ------------------------------------------------------------ device
 
+// Clippy 1.95 wants the loader-chain walk rewritten; it stays as Clipfall has it
+// until a real Steam session is confirmed to record (then simplify).
+#[allow(clippy::nonminimal_bool)]
 unsafe extern "system" fn create_device(
     physical: vk::PhysicalDevice,
     info: *const vk::DeviceCreateInfo<'_>,

@@ -114,12 +114,13 @@ pub fn gop_us(priority: &str) -> i64 {
 }
 
 /// A priority's NVENC settings, best first: each later entry drops a tool
-/// an older GPU or driver may lack (10-bit, multipass, lookahead, AQ), so
-/// opening falls down the list until one works. Levels from the encoder
-/// study (`docs/perf/encoder-study.md`); HEVC's CQ scale runs 2 lower.
+/// an older GPU or driver may lack (multipass, lookahead, AQ), so opening
+/// falls down the list until one works. Tools from the encoder study
+/// (`docs/perf/encoder-study.md`). Quality levels stay the old qualities'
+/// CQs (ultra 19, very high 23, high 27) until the game references are
+/// measured; 10-bit stays opt-in until exports take 10-bit input.
 pub fn tunings_for(priority: &str, codec: &str) -> Vec<Tuning> {
-    let hevc = encoder_name(codec) != "av1_nvenc";
-    let cq = |av1: u32| if hevc { av1 - 2 } else { av1 };
+    let cq = |c: u32| c;
     let t = |preset: &str, tune: &str, cq: u32, la: u32, mp: &str, hbd: bool, taq: bool| Tuning {
         preset: preset.into(),
         tune: tune.into(),
@@ -129,26 +130,26 @@ pub fn tunings_for(priority: &str, codec: &str) -> Vec<Tuning> {
         lookahead: la,
         multipass: mp.into(),
         high_bit_depth: hbd && encoder_name(codec) != "h264_nvenc",
+        // (`hbd` is false in every list for now: see above.)
     };
     let mut v = match priority {
         "quality" => vec![
-            t("p6", "hq", cq(20), 8, "qres", true, true),
-            t("p6", "hq", cq(20), 8, "qres", false, false),
-            t("p5", "hq", cq(20), 0, "disabled", false, false),
+            t("p6", "hq", cq(19), 8, "qres", false, true),
+            t("p6", "hq", cq(19), 8, "disabled", false, false),
+            t("p5", "hq", cq(19), 0, "disabled", false, false),
         ],
         "small" => vec![
-            t("p5", "hq", cq(29), 8, "qres", true, false),
-            t("p5", "hq", cq(29), 8, "disabled", false, false),
-            t("p5", "hq", cq(29), 0, "disabled", false, false),
+            t("p5", "hq", cq(27), 8, "qres", false, false),
+            t("p5", "hq", cq(27), 8, "disabled", false, false),
+            t("p5", "hq", cq(27), 0, "disabled", false, false),
         ],
         "low_gpu" => vec![
-            t("p1", "ll", cq(25), 0, "disabled", false, false),
-            t("p1", "hq", cq(25), 0, "disabled", false, false),
+            t("p1", "ll", cq(23), 0, "disabled", false, false),
+            t("p1", "hq", cq(23), 0, "disabled", false, false),
         ],
         _ => vec![
-            t("p5", "hq", cq(25), 8, "disabled", true, false),
-            t("p5", "hq", cq(25), 8, "disabled", false, false),
-            t("p5", "hq", cq(25), 0, "disabled", false, false),
+            t("p5", "hq", cq(23), 8, "disabled", false, false),
+            t("p5", "hq", cq(23), 0, "disabled", false, false),
         ],
     };
     v.dedup();
@@ -652,12 +653,13 @@ mod tuning_tests {
             let last = av1.last().unwrap();
             assert!(!last.high_bit_depth && last.multipass == "disabled" && last.lookahead == 0);
             assert!(!last.spatial_aq && !last.temporal_aq);
-            // HEVC: CQ two lower; H.264 has no 10-bit here.
+            // The old qualities' levels, the same for every codec; 10-bit opt-in.
             let hevc = tunings_for(p, "hevc");
-            assert_eq!(hevc[0].cq + 2, av1[0].cq);
-            assert!(tunings_for(p, "h264").iter().all(|t| !t.high_bit_depth));
+            assert_eq!(hevc[0].cq, av1[0].cq);
+            assert!(av1.iter().chain(&hevc).all(|t| !t.high_bit_depth));
         }
         assert!(tunings_for("small", "av1")[0].cq > tunings_for("quality", "av1")[0].cq);
+        assert_eq!(tunings_for("balanced", "av1")[0].cq, cq_for("very_high"));
         assert_eq!(gop_us("balanced"), 2_000_000);
     }
 

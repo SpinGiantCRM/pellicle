@@ -115,6 +115,20 @@ impl Shared {
         out
     }
 
+    /// Video track `index`'s current parameters.
+    fn current_params(&self, index: usize) -> Option<Arc<StreamParams>> {
+        if index == 0 {
+            self.params.lock().expect("params").clone()
+        } else {
+            self.extra_params
+                .lock()
+                .expect("extra params")
+                .get(index - 1)
+                .cloned()
+                .flatten()
+        }
+    }
+
     /// Store video track `index`'s parameters (`None`: restarting).
     fn set_params(&self, index: usize, p: Option<Arc<StreamParams>>) {
         if index == 0 {
@@ -874,13 +888,20 @@ impl Pipeline {
             .fetch_add(began.elapsed().as_nanos() as u64, Ordering::Relaxed);
         // The first encoder after a restart must make the same stream as the
         // packets carried over, or they can't share a file.
-        if let Some(p) = &params
-            && self.track == 0
-            && let Some(old) = self.shared.carried.lock().expect("carried").take()
-            && !old.same_stream(p)
-        {
-            tracing::info!("native recorder: the stream changed; the buffer starts again");
-            clear = true;
+        // Any new encoder (a restart's, a renegotiation's, or a fallback
+        // entry after a reopen) must make the same stream as the packets in
+        // the buffer, or they can't share a file.
+        if let Some(p) = &params {
+            let carried = if self.track == 0 {
+                self.shared.carried.lock().expect("carried").take()
+            } else {
+                None
+            };
+            let previous = carried.or_else(|| self.shared.current_params(self.track));
+            if previous.is_some_and(|old| !old.same_stream(p)) {
+                tracing::info!("native recorder: the stream changed; the buffer starts again");
+                clear = true;
+            }
         }
         {
             let mut ring = self.shared.ring.lock().expect("ring");
