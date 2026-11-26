@@ -66,6 +66,17 @@ impl Drop for Session {
         let _ = self.connection.clone().close();
     }
 }
+/// Ends the watchdog wait when dropped.
+struct Finish(Option<std::sync::mpsc::Sender<()>>);
+
+impl Drop for Finish {
+    fn drop(&mut self) {
+        if let Some(tx) = self.0.take() {
+            let _ = tx.send(());
+        }
+    }
+}
+
 fn watch_closed(connection: &Connection, path: &OwnedObjectPath) -> Result<Arc<AtomicBool>> {
     let watcher = Proxy::new_owned(
         connection.clone(),
@@ -171,6 +182,9 @@ impl Session {
         // Signal iteration has no blocking timeout. A watchdog closes this own
         // connection after two minutes; it cannot affect another application's session.
         let (finish, timeout) = std::sync::mpsc::channel::<()>();
+        // Dropping the sender (success or any early error) stops the
+        // watchdog at once, so a failed open doesn't keep its bus connection.
+        let finish = Finish(Some(finish));
         let watchdog = connection.clone();
         std::thread::spawn(move || {
             if matches!(
@@ -272,7 +286,7 @@ impl Session {
         }
         let fd = session.remote()?;
         drop(portal);
-        let _ = finish.send(());
+        drop(finish);
         Ok((session, fd))
     }
 }

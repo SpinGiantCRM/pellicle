@@ -1,6 +1,14 @@
 [workspace]
 resolver = "3"
-members = ["crates/*"]
+members = [
+    "crates/pellicle-broker",
+    "crates/pellicle-capture",
+    "crates/pellicle-gamecap",
+    "crates/pellicle-glcap",
+    "crates/pellicle-quirks",
+    "crates/pellicle-recorder",
+    "crates/pellicle-vklayer",
+]
 
 [workspace.package]
 version = "0.1.0-dev"

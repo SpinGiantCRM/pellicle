@@ -183,7 +183,7 @@ pub fn ask(app: &str, who: &Identity, timeout: Duration) -> Result<bool, String>
         )
         .map_err(|e| e.to_string())?;
     let (tx, rx) = std::sync::mpsc::channel();
-    std::thread::spawn(move || {
+    let listener = std::thread::spawn(move || {
         for signal in actions.by_ref() {
             if let Ok((nid, key)) = signal.body().deserialize::<(u32, String)>()
                 && nid == id
@@ -195,6 +195,11 @@ pub fn ask(app: &str, who: &Identity, timeout: Duration) -> Result<bool, String>
     });
     let answer = rx.recv_timeout(timeout).unwrap_or(false);
     let _ = proxy.call::<_, _, ()>("CloseNotification", &(id,));
+    // Close this prompt's own bus connection: that ends the signal stream,
+    // so the listener thread exits and nothing stays on the user's bus.
+    drop(proxy);
+    let _ = connection.close();
+    let _ = listener.join();
     Ok(answer)
 }
 

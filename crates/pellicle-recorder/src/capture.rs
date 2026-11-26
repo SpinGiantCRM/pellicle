@@ -1707,16 +1707,18 @@ pub(crate) mod tests {
             .env_remove("WAYLAND_DISPLAY")
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null());
-        let mut child = cmd.spawn().expect("gamescope");
+        // Its own process group, so the whole tree (gamescope and the game it
+        // runs) can be stopped, and is stopped even if this test panics.
+        std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
+        let mut child = Tree(Some(cmd.spawn().expect("gamescope")));
         let until = Instant::now() + Duration::from_secs(secs);
         while Instant::now() < until {
             if let Ok(ev) = rx.recv_timeout(Duration::from_millis(50)) {
                 p.game_event(ev);
             }
         }
-        // Only stop what this test started.
-        unsafe { libc::kill(child.id() as i32, libc::SIGTERM) };
-        let _ = child.wait();
+        // Only stop what this test started: its own process group.
+        child.stop();
         let t_end = Instant::now() + Duration::from_secs(2);
         while Instant::now() < t_end {
             if let Ok(ev) = rx.recv_timeout(Duration::from_millis(50)) {
@@ -2170,6 +2172,37 @@ pub(crate) mod tests {
 
     /// A PipeWire video node from GStreamer's test source (like a portal's
     /// monitor stream, in shared memory). Killed on drop.
+    /// A test's child process group: SIGTERM, a short grace, then SIGKILL,
+    /// and waited for, so no process outlives the test.
+    struct Tree(Option<std::process::Child>);
+
+    impl Tree {
+        fn stop(&mut self) {
+            let Some(mut child) = self.0.take() else {
+                return;
+            };
+            let group = -(child.id() as i32);
+            // SAFETY: signals only the process group this test created.
+            unsafe { libc::kill(group, libc::SIGTERM) };
+            let until = Instant::now() + Duration::from_secs(3);
+            while Instant::now() < until {
+                if let Ok(Some(_)) = child.try_wait() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            // SAFETY: as above; whatever in the group is left gets SIGKILL.
+            unsafe { libc::kill(group, libc::SIGKILL) };
+            let _ = child.wait();
+        }
+    }
+
+    impl Drop for Tree {
+        fn drop(&mut self) {
+            self.stop();
+        }
+    }
+
     struct TestNode(std::process::Child);
 
     impl Drop for TestNode {
