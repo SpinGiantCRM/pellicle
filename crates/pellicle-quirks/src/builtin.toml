@@ -1,0 +1,62 @@
+# pellicle's built-in quirk table.
+#
+# Each [[quirk]] applies when every key in its `match` table matches the running
+# system; its other fields override what earlier matching entries said. Fields an
+# entry leaves out keep their earlier value. Start: `Quirks::default()`, the
+# safest assumptions (implicit sync, colour unverified, rate not honoured).
+#
+# Users and packagers can add or replace entries (same `id` replaces) in
+# $XDG_CONFIG_HOME/pellicle/quirks.toml. See docs/QUIRKS.md.
+#
+# Version ranges are [first, end) pairs of major.minor.patch versions.
+
+schema = 1
+
+[[quirk]]
+id = "hyprland-xdph"
+note = "xdph has no SyncTimeline (requesting it fails buffer allocation); Hyprland signals ready after its EGL fence, so buffers arrive finished. Cursor modes: hidden and embedded only. Output size is physical; mapping_id names the connector. Any monitor stream blocks direct scanout for that monitor."
+match = { compositor = "hyprland" }
+explicit_sync = false
+acquire_wait_needed = false
+cursor_modes = ["hidden", "embedded"]
+output_match = "mapping_id"
+blocks_direct_scanout = true
+render_per_stream = true
+token_name = "hyprland"
+
+[[quirk]]
+id = "hyprland-xdph-rate"
+note = "xdph 1.5 negotiates maxFramerate (clamped by screencopy:max_fps, default 120) but can deliver above it: 51/s at max 30 and 86/s at max 60 (measured 2026-11-26, desktop). Enforce consumer rates downstream."
+match = { compositor = "hyprland" }
+max_framerate = "negotiated_but_exceeded"
+
+[[quirk]]
+id = "hyprland-0.57-colour"
+note = "Live-validated on 0.57.2 with xdph 1.5.0 under cm = hdr: SDR sRGB bytes, unchanged, even on a PQ output. A later family must be re-probed first."
+match = { compositor = "hyprland", version = [["0.57.0", "0.58.0"]] }
+colour_contract_verified = true
+sdr_under_hdr = true
+
+[[quirk]]
+id = "kwin"
+note = "KWin renders each stream separately (full scene per stream), is damage-driven, honours maxFramerate and matches outputs by logical position and size. Explicit sync (SyncTimeline) when the DRM device supports timelines."
+match = { compositor = "kwin" }
+explicit_sync = true
+acquire_wait_needed = true
+cursor_modes = ["hidden", "embedded", "metadata"]
+output_match = "position_size"
+max_framerate = "honoured"
+render_per_stream = true
+token_name = "kwin"
+
+[[quirk]]
+id = "kwin-6.7-6.8-colour"
+note = "KWin 6.7.5 and 6.8.0 use an ARGB8888 source and an sRGB-labelled SDR render target. Patch 50 and above are development snapshots."
+match = { compositor = "kwin", version = [["6.7.0", "6.7.50"], ["6.8.0", "6.8.50"]] }
+colour_contract_verified = true
+
+[[quirk]]
+id = "nvidia-block-linear"
+note = "NVIDIA proprietary: DMA-BUFs use block-linear modifiers; negotiate from the importer's one-plane modifiers and take stride/offset per buffer. Zero-copy CUDA import needs ARGB8888 (XR24 fails CUDA EGL registration)."
+match = { gpu_vendor = "nvidia" }
+prefer_alpha_format = true

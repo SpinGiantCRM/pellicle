@@ -1,0 +1,20 @@
+[package]
+name = "pellicle-quirks"
+description = "Compositor, portal and driver detection, and their known quirks as data (built-in table plus user overrides)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+
+[dependencies]
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+toml = "0.9"
+zbus = { version = "5.19", default-features = false, features = ["blocking-api", "async-io"], optional = true }
+
+[features]
+default = ["dbus"]
+# KWin detection over the session bus.
+dbus = ["dep:zbus"]

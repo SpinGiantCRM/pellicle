@@ -13,6 +13,7 @@ publish = false
 [workspace.dependencies]
 pellicle-gamecap = { path = "crates/pellicle-gamecap" }
 pellicle-recorder = { path = "crates/pellicle-recorder" }
+pellicle-quirks = { path = "crates/pellicle-quirks" }
 
 anyhow = "1"
 thiserror = "2"
