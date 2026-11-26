@@ -7,8 +7,11 @@ Nanoleaf screen mirror. Each had its own capture code, each solved the same
 compositor and driver problems separately, and when both ran, the compositor drew
 the screen twice.
 
-Status: extraction in progress. This document is the plan and the contract; the
-code catches up with it in the order under [Roadmap](#roadmap).
+Status (2026-11-26): extraction done for Clipfall's recorder and Nanoleaf's portal
+and PipeWire capture; the quirk table and the broker exist and are tested without a
+compositor. Not yet done: a live end-to-end run on a desktop, the recorder's own
+screen path moved onto `pellicle-capture`, `pellicle-gpu`, the game-frame fast
+path and the extension layers. See [Roadmap](#roadmap).
 
 ## Goals
 
@@ -238,15 +241,15 @@ broker-side hooks.
 
 ## Roadmap
 
-1. **Extract** — import Clipfall's recorder crates and Nanoleaf's capture code with
-   history; build, test and lint clean in one workspace; no behaviour changes.
+1. **Extract** (done) — Clipfall's recorder crates and Nanoleaf's capture code, without
+   history (owner's choice); build, test and lint clean in one workspace.
 2. **Decouple** — re-home Clipfall's config/event/audio types; make namespaces
    caller-supplied; turn Nanoleaf's helper into library calls (no
    `process::exit`, no app-crate dependency).
 3. **Unify screen capture** — one `pellicle-capture` stream used by both the recorder
    and Nanoleaf; quirk table wired in.
-4. **Share** — broker + client with demand policies, then the game-frame fast path
-   pilot.
+4. **Share** — broker + client with demand policies (done, awaiting a live run),
+   then the game-frame fast path pilot.
 5. **Extend** — L0 overrides, then L1 hooks after a spike on GLES vs Vulkan, L2/L3.
 
 The apps switch over when their maintainers choose; pellicle publishes integration

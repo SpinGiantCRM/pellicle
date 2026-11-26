@@ -20,15 +20,15 @@ frame; with pellicle, apps that want the same picture share one.
 
 | Crate | What it does |
 | --- | --- |
-| `pellicle-recorder` | Screen (portal + PipeWire), window and game capture; NVENC and VA-API encoding; replay ring with disk spill; MKV clips and sessions; audio tracks |
+| `pellicle-capture` | Screen capture through the portal and PipeWire: sessions, restore tokens, monitor matching, DMA-BUF frames with sync handled. No GPU stack; import frames however you like |
+| `pellicle-broker` | One capture shared by several apps: a broker daemon (`pellicle-broker`) and a client that falls back to the app's own stream |
+| `pellicle-quirks` | Compositor and driver behaviour as data, with user overrides ([docs](docs/QUIRKS.md)) |
+| `pellicle-recorder` | Screen, window and game recording: NVENC and VA-API encoding, replay ring with disk spill, MKV clips and sessions, audio tracks |
 | `pellicle-gamecap` | Game-capture protocol and socket, anti-cheat list and capture policy |
 | `pellicle-vklayer` | Vulkan layer that hands a game's frames to the recorder |
 | `pellicle-glcap` | The same for OpenGL games (`LD_PRELOAD` shim and launcher) |
 
-Coming next: `pellicle-capture` (portal and PipeWire screen capture as a small,
-GPU-stack-free library), `pellicle-gpu` (DMA-BUF import and sync helpers),
-`pellicle-quirks` (compositor and driver quirks as data) and `pellicle-broker`
-(one capture shared by several apps).
+Using it from an app: [docs/INTEGRATION.md](docs/INTEGRATION.md).
 
 ## Requirements
 

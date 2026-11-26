@@ -1,0 +1,35 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  check:
+    name: ${{ matrix.toolchain }}
+    runs-on: ubuntu-latest
+    container: archlinux:latest
+    strategy:
+      fail-fast: false
+      matrix:
+        # 1.95: the oldest Rust pellicle supports (Nanoleaf builds with it).
+        toolchain: [stable, "1.95"]
+    steps:
+      - uses: actions/checkout@v4
+      - name: System packages
+        run: |
+          pacman -Syu --noconfirm --needed base-devel clang ffmpeg pipewire libva libdrm mesa \
+            vulkan-icd-loader vulkan-headers wayland rustup dbus
+          rustup toolchain install ${{ matrix.toolchain }} --profile minimal -c clippy,rustfmt
+          rustup default ${{ matrix.toolchain }}
+      - name: Format
+        if: matrix.toolchain == 'stable'
+        run: cargo fmt --all --check
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - name: Test
+        run: dbus-run-session -- cargo test --workspace --locked

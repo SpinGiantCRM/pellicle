@@ -19,7 +19,7 @@ explicit rate control, lossless (#99)").
 | `crates/glcap` | `crates/pellicle-glcap` |
 | `packaging/linux/clipfall_capture.json.in` | `packaging/clipfall_capture.json.in` |
 | `packaging/ffmpeg/`, `packaging/notices/` | same |
-| `scripts/update_anticheat_list.py` | same |
+| `scripts/update_anticheat_list.py` | rewritten in Rust: `crates/pellicle-gamecap/examples/update-anticheat.rs` |
 | `docs/architecture/ADR-002-native-recorder.md`, `docs/architecture/research/*`, `docs/perf/recorder.md` | `docs/history/clipfall/` |
 
 Changes made while copying:

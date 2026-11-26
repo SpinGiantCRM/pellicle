@@ -6,7 +6,7 @@ or ships. Cargo dependencies carry their own licences (see `cargo deny check`).
 ## Anti-cheat game list
 
 `crates/pellicle-gamecap/src/anticheat.rs` is generated from the AreWeAntiCheatYet
-games list (MIT); `scripts/update_anticheat_list.py` regenerates it. Licence text:
+games list (MIT); `cargo run -p pellicle-gamecap --example update-anticheat` regenerates it. Licence text:
 `packaging/notices/awacy-LICENSE`.
 
 ## FFmpeg, Opus, dav1d

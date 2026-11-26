@@ -26,8 +26,7 @@ git -C "$cf" log --oneline "$old..$new" -- crates/recorder crates/gamecap crates
 
 git -C "$cf" diff --binary "$old" "$new" -- \
     crates/recorder crates/gamecap crates/vklayer crates/glcap \
-    packaging/linux/clipfall_capture.json.in packaging/ffmpeg packaging/notices \
-    scripts/update_anticheat_list.py |
+    packaging/linux/clipfall_capture.json.in packaging/ffmpeg packaging/notices |
   sed -E \
     -e 's#(a|b)/crates/(recorder|gamecap|vklayer|glcap)/#\1/crates/pellicle-\2/#g' \
     -e 's#(a|b)/packaging/linux/clipfall_capture\.json\.in#\1/packaging/clipfall_capture.json.in#g' \
