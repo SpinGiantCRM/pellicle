@@ -1,9 +1,9 @@
-//! The capture thread: a PipeWire stream negotiated for DMA-BUF, each buffer
-//! handed to the encoder backend (NVENC or VA-API, see `backend`) and the
-//! packets pushed into the replay ring.
+//! The capture thread: screen frames from pellicle-capture streams (one per
+//! monitor, all on one PipeWire loop), window and game frames from their own
+//! sources, each handed to the encoder backend (NVENC or VA-API, see
+//! `backend`) and the packets pushed into the replay ring.
 
 use std::cell::RefCell;
-use std::collections::HashMap;
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -12,11 +12,6 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, Result};
 use pipewire as pw;
-use pw::spa;
-use spa::param::format::{FormatProperties, MediaSubtype, MediaType};
-use spa::param::video::VideoFormat;
-use spa::pod::{ChoiceValue, Object, Pod, Property, PropertyFlags, Value};
-use spa::utils::{Choice, ChoiceEnum, ChoiceFlags, Fraction, Id, Rectangle, SpaTypes};
 
 use crate::backend::{self, Backend};
 use crate::egl;
@@ -189,146 +184,6 @@ pub struct Settings {
 const KEYFRAME_US: i64 = 1_000_000;
 const MAX_CONSECUTIVE_ERRORS: u32 = 120;
 
-fn pod_bytes(obj: Object) -> Vec<u8> {
-    spa::pod::serialize::PodSerializer::serialize(
-        std::io::Cursor::new(Vec::new()),
-        &Value::Object(obj),
-    )
-    .expect("serialise pod")
-    .0
-    .into_inner()
-}
-
-/// A video format offer; with no modifiers it's a shared-memory offer. The
-/// compositor is asked for at most `fps` frames a second (the recording's
-/// rate): faster ones would only be dropped after it made them.
-fn format_pod(fmt: VideoFormat, mods: &[u64], fixate: bool, fps: u32) -> Vec<u8> {
-    let mods: Vec<i64> = mods.iter().map(|m| *m as i64).collect();
-    let key = FormatProperties::VideoModifier.as_raw();
-    let modifier = if mods.is_empty() {
-        None
-    } else if fixate || mods.len() == 1 {
-        Some(Property {
-            key,
-            flags: PropertyFlags::MANDATORY,
-            value: Value::Long(mods[0]),
-        })
-    } else {
-        Some(Property {
-            key,
-            flags: PropertyFlags::MANDATORY
-                | PropertyFlags::from_bits_retain(spa::sys::SPA_POD_PROP_FLAG_DONT_FIXATE),
-            value: Value::Choice(ChoiceValue::Long(Choice(
-                ChoiceFlags::empty(),
-                ChoiceEnum::Enum {
-                    default: mods[0],
-                    alternatives: mods.clone(),
-                },
-            ))),
-        })
-    };
-    let mut properties = vec![
-        Property::new(
-            FormatProperties::MediaType.as_raw(),
-            Value::Id(Id(MediaType::Video.as_raw())),
-        ),
-        Property::new(
-            FormatProperties::MediaSubtype.as_raw(),
-            Value::Id(Id(MediaSubtype::Raw.as_raw())),
-        ),
-        Property::new(
-            FormatProperties::VideoFormat.as_raw(),
-            Value::Id(Id(fmt.as_raw())),
-        ),
-        Property::new(
-            FormatProperties::VideoSize.as_raw(),
-            Value::Choice(ChoiceValue::Rectangle(Choice(
-                ChoiceFlags::empty(),
-                ChoiceEnum::Range {
-                    default: Rectangle {
-                        width: 1920,
-                        height: 1080,
-                    },
-                    min: Rectangle {
-                        width: 1,
-                        height: 1,
-                    },
-                    max: Rectangle {
-                        width: 8192,
-                        height: 8192,
-                    },
-                },
-            ))),
-        ),
-        Property::new(
-            FormatProperties::VideoFramerate.as_raw(),
-            Value::Choice(ChoiceValue::Fraction(Choice(
-                ChoiceFlags::empty(),
-                ChoiceEnum::Range {
-                    default: Fraction { num: 0, denom: 1 },
-                    min: Fraction { num: 0, denom: 1 },
-                    max: Fraction {
-                        num: 1000,
-                        denom: 1,
-                    },
-                },
-            ))),
-        ),
-    ];
-    let fps = fps.max(1);
-    properties.push(Property::new(
-        FormatProperties::VideoMaxFramerate.as_raw(),
-        Value::Choice(ChoiceValue::Fraction(Choice(
-            ChoiceFlags::empty(),
-            ChoiceEnum::Range {
-                default: Fraction { num: fps, denom: 1 },
-                min: Fraction { num: 1, denom: 1 },
-                max: Fraction { num: fps, denom: 1 },
-            },
-        ))),
-    ));
-    properties.extend(modifier);
-    pod_bytes(Object {
-        type_: SpaTypes::ObjectParamFormat.as_raw(),
-        id: spa::param::ParamType::EnumFormat.as_raw(),
-        properties,
-    })
-}
-
-fn buffers_pod(shm: bool) -> Vec<u8> {
-    let types = if shm {
-        (1 << spa::sys::SPA_DATA_MemFd) | (1 << spa::sys::SPA_DATA_MemPtr)
-    } else {
-        1 << spa::sys::SPA_DATA_DmaBuf
-    };
-    pod_bytes(Object {
-        type_: SpaTypes::ObjectParamBuffers.as_raw(),
-        id: spa::param::ParamType::Buffers.as_raw(),
-        properties: vec![Property::new(
-            spa::sys::SPA_PARAM_BUFFERS_dataType,
-            Value::Int(types),
-        )],
-    })
-}
-
-/// Ask for each buffer's header (its presentation time).
-fn header_meta_pod() -> Vec<u8> {
-    pod_bytes(Object {
-        type_: SpaTypes::ObjectParamMeta.as_raw(),
-        id: spa::param::ParamType::Meta.as_raw(),
-        properties: vec![
-            Property::new(
-                spa::sys::SPA_PARAM_META_type,
-                Value::Id(Id(spa::sys::SPA_META_Header)),
-            ),
-            Property::new(
-                spa::sys::SPA_PARAM_META_size,
-                Value::Int(std::mem::size_of::<spa::sys::spa_meta_header>() as i32),
-            ),
-        ],
-    })
-}
-
 /// A frame's time (µs since `start`) from its header's presentation time
 /// (CLOCK_MONOTONIC ns) when that is plausible: not in the future and at most
 /// `MAX_PTS_AGE_US` old. Otherwise (no header, another clock) arrival time.
@@ -348,40 +203,6 @@ fn frame_time(pts_ns: Option<i64>, start_ns: u64, arrival_us: i64) -> i64 {
 
 /// Oldest a buffer's presentation time may be relative to its arrival.
 const MAX_PTS_AGE_US: i64 = 100_000;
-
-/// The modifier property of a negotiated Format pod: (needs fixation, candidates).
-fn modifier_prop(param: &Pod) -> Option<(bool, Vec<u64>)> {
-    let (_, v) =
-        spa::pod::deserialize::PodDeserializer::deserialize_any_from(param.as_bytes()).ok()?;
-    let Value::Object(o) = v else { return None };
-    let p = o
-        .properties
-        .iter()
-        .find(|p| p.key == FormatProperties::VideoModifier.as_raw())?;
-    let dont_fixate = p.flags.bits() & spa::sys::SPA_POD_PROP_FLAG_DONT_FIXATE != 0;
-    let mods = match &p.value {
-        Value::Long(m) => vec![*m as u64],
-        Value::Choice(ChoiceValue::Long(Choice(_, ChoiceEnum::None(m)))) => vec![*m as u64],
-        Value::Choice(ChoiceValue::Long(Choice(
-            _,
-            ChoiceEnum::Enum {
-                default,
-                alternatives,
-            },
-        ))) => {
-            let mut v = vec![*default as u64];
-            v.extend(
-                alternatives
-                    .iter()
-                    .map(|m| *m as u64)
-                    .filter(|m| *m != *default as u64),
-            );
-            v
-        }
-        _ => return None,
-    };
-    Some((dont_fixate && mods.len() > 1, mods))
-}
 
 /// Wait (briefly) for writers of a DMA-BUF to finish, via its implicit fence.
 /// Best effort: drivers that don't export fences return at once.
@@ -441,8 +262,6 @@ struct Pipeline {
     size: (u32, u32),
     /// Shared-memory frames (no usable DMA-BUF format was agreed).
     shm: bool,
-    /// Mapped MemFd buffers, by fd.
-    maps: HashMap<i32, (*mut libc::c_void, usize)>,
     start: Instant,
     /// CLOCK_MONOTONIC at `start`, for game frames' present times.
     start_ns: u64,
@@ -489,7 +308,6 @@ impl Pipeline {
             modifier: 0,
             size: (0, 0),
             shm: false,
-            maps: HashMap::new(),
             start,
             // CLOCK_MONOTONIC at `start` (which a carried-over restart moves
             // back), so game frames and buffer headers land on the same clock.
@@ -536,31 +354,6 @@ impl Pipeline {
         self.last_key = None;
         // The encoder is closed: nothing to repeat until the next picture.
         self.can_repeat = false;
-        for (_, (ptr, len)) in self.maps.drain() {
-            unsafe { libc::munmap(ptr, len) };
-        }
-    }
-
-    /// Map a MemFd buffer once and reuse the mapping.
-    fn map(&mut self, fd: i32, offset: u32, len: usize) -> Option<*const u8> {
-        if let Some((p, _)) = self.maps.get(&fd) {
-            return Some(*p as *const u8);
-        }
-        let p = unsafe {
-            libc::mmap(
-                std::ptr::null_mut(),
-                len + offset as usize,
-                libc::PROT_READ,
-                libc::MAP_SHARED,
-                fd,
-                0,
-            )
-        };
-        if p == libc::MAP_FAILED {
-            return None;
-        }
-        self.maps.insert(fd, (p, len + offset as usize));
-        Some(p as *const u8)
     }
 
     /// Keep the encoder on the GPU that made the negotiated buffers.
@@ -1276,13 +1069,9 @@ fn run_inner(
     let audio_tracks = crate::audio::tracks(&settings.audio_sources, settings.game_mode);
 
     let ml_quit = mainloop.clone();
-    // Set when we stop on request, so the resulting disconnect isn't reported as a failure.
-    let stopping = Rc::new(std::cell::Cell::new(false));
-    let stopping_set = stopping.clone();
-    let _stop = stop.attach(mainloop.loop_(), move |_| {
-        stopping_set.set(true);
-        ml_quit.quit()
-    });
+    // A stop on request quits the loop; the streams are closed afterwards
+    // (`Attached::close`), so that disconnect is never reported as a failure.
+    let _stop = stop.attach(mainloop.loop_(), move |_| ml_quit.quit());
 
     // One pipeline (encoder) per monitor, all on one clock.
     let multi = nodes.len() > 1;
@@ -1307,7 +1096,6 @@ fn run_inner(
             pipe.clone(),
             &mainloop,
             shared.clone(),
-            stopping.clone(),
         )?);
         pipes.push(pipe);
     }
@@ -1319,9 +1107,8 @@ fn run_inner(
     mainloop.run();
     drop(idle_timer);
     drop(audio);
-    for (stream, listener) in streams {
-        let _ = stream.disconnect();
-        drop(listener);
+    for stream in streams {
+        let _ = stream.close();
     }
     for p in &pipes {
         p.borrow_mut().reset();
@@ -1331,16 +1118,130 @@ fn run_inner(
     Ok(())
 }
 
-/// Connect a screen-capture stream for `node`, feeding `pipe`.
+/// Feeds one monitor's frames from a pellicle-capture stream into `pipe`.
+/// The stream does the negotiation (modifiers from the encoder backends,
+/// fixation, `maxFramerate` = the recording's rate, shared memory last) and
+/// skips corrupt buffers; this decides which frames get encoded.
+struct ScreenSink {
+    pipe: Rc<RefCell<Pipeline>>,
+    shared: Arc<Shared>,
+    mainloop: pw::main_loop::MainLoopRc,
+}
+
+impl pellicle_capture::stream::Sink for ScreenSink {
+    fn format(&mut self, info: Option<&pellicle_capture::stream::FormatInfo>) {
+        let mut p = self.pipe.borrow_mut();
+        p.reset();
+        p.ready = false;
+        let Some(info) = info else { return };
+        p.size = (info.width, info.height);
+        match info.modifier {
+            None => {
+                p.shm = true;
+                p.settle(None);
+                tracing::info!(
+                    "native recorder: {}x{} {:?} in shared memory (CPU copy)",
+                    p.size.0,
+                    p.size.1,
+                    info.format
+                );
+            }
+            Some(m) => {
+                p.shm = false;
+                p.fourcc = if info.format == pellicle_capture::stream::PixelFormat::Bgra {
+                    egl::DRM_FORMAT_ARGB8888
+                } else {
+                    egl::DRM_FORMAT_XRGB8888
+                };
+                p.modifier = m;
+                p.settle(Some(m));
+                tracing::info!(
+                    "native recorder: {}x{} {:?} modifier {:#x}",
+                    p.size.0,
+                    p.size.1,
+                    info.format,
+                    m
+                );
+            }
+        }
+        p.ready = true;
+    }
+
+    /// A frame for a slot that already has one is dropped before any import
+    /// or GPU wait. Arrival time is never earlier than the presentation time
+    /// the encoder uses, so a slot taken by arrival time is taken either way.
+    fn wants(&mut self, arrived: Instant) -> bool {
+        let p = self.pipe.borrow();
+        if !p.ready {
+            return false;
+        }
+        let t = arrived.saturating_duration_since(p.start).as_micros() as i64;
+        if p.slot_taken(t) {
+            let stats = &p.shared.stats;
+            stats.pictures_in.fetch_add(1, Ordering::Relaxed);
+            stats.drops.fetch_add(1, Ordering::Relaxed);
+            return false;
+        }
+        true
+    }
+
+    fn frame(&mut self, f: &pellicle_capture::stream::Frame<'_>) -> Result<()> {
+        let mut p = self.pipe.borrow_mut();
+        if !p.ready {
+            return Ok(());
+        }
+        let r = if !f.planes.is_empty() && !p.shm {
+            let planes: Vec<egl::Plane> = f
+                .planes
+                .iter()
+                .map(|pl| egl::Plane {
+                    fd: std::os::fd::AsRawFd::as_raw_fd(&pl.fd),
+                    offset: pl.offset,
+                    stride: pl.stride as u32,
+                })
+                .collect();
+            p.frame(backend::Pixels::DmaBuf(&planes), f.pts_ns)
+        } else if let (Some(data), Some((offset, stride, size)), true) =
+            (f.shm, f.shm_layout, p.shm)
+        {
+            let stride = stride.max(0) as u32;
+            let need = stride as usize * p.size.1 as usize;
+            let start = offset as usize;
+            if (size as usize) < need || stride < p.size.0 * 4 || data.len() < start + need {
+                return Ok(()); // empty or damaged-only buffer
+            }
+            let data = &data[start..start + need];
+            p.frame(backend::Pixels::Shm { data, stride }, f.pts_ns)
+        } else {
+            return Ok(());
+        };
+        match r {
+            Ok(()) => p.errors = 0,
+            Err(e) => {
+                p.errors += 1;
+                if p.errors == 1 {
+                    tracing::warn!("native recorder frame: {e:#}");
+                }
+                if p.errors >= MAX_CONSECUTIVE_ERRORS {
+                    fail(&self.shared, format!("{e:#}"));
+                    self.mainloop.quit();
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Attach a screen-capture stream for `node`, feeding `pipe`.
 fn screen_stream<'c>(
     core: &'c pw::core::Core,
     node: u32,
     pipe: Rc<RefCell<Pipeline>>,
     mainloop: &pw::main_loop::MainLoopRc,
     shared: Arc<Shared>,
-    stopping: Rc<std::cell::Cell<bool>>,
-) -> Result<(pw::stream::StreamBox<'c>, pw::stream::StreamListener<()>)> {
-    let (ar, xr) = {
+) -> Result<pellicle_capture::stream::Attached<'c, ScreenSink>> {
+    use pellicle_capture::stream::{Config, Delivery, PixelFormat, Target};
+    let (ar, xr, fps) = {
         let p = pipe.borrow();
         let mods_for = |fourcc| {
             let lists: Vec<Vec<u64>> = p.backends.iter().map(|b| b.modifiers(fourcc)).collect();
@@ -1349,194 +1250,43 @@ fn screen_stream<'c>(
         (
             mods_for(egl::DRM_FORMAT_ARGB8888),
             mods_for(egl::DRM_FORMAT_XRGB8888),
+            p.settings.fps,
         )
     };
-    let stream = pw::stream::StreamBox::new(
+    let config = Config {
+        name: "clipfall-recorder".into(),
+        max_fps: fps,
+        dmabuf: vec![(PixelFormat::Bgra, ar), (PixelFormat::Bgrx, xr)],
+        // Shared memory last: only when no DMA-BUF layout is shared with the
+        // compositor (another GPU, or a compositor without DMA-BUF screencast).
+        shm: vec![PixelFormat::Bgrx, PixelFormat::Bgra],
+        // The encoder backends wait for (or import) the producer's fence.
+        wait_implicit: false,
+        delivery: Delivery::Every,
+        ..Default::default()
+    };
+    let (sh, ml) = (shared.clone(), mainloop.clone());
+    let on_error: pellicle_capture::stream::OnError = Box::new(move |e: &str| {
+        let msg = if e == "Screen sharing ended" {
+            "screen sharing ended".to_owned()
+        } else {
+            format!("screen capture stream failed: {e}")
+        };
+        fail(&sh, msg);
+        ml.quit();
+    });
+    let sink = ScreenSink {
+        pipe,
+        shared,
+        mainloop: mainloop.clone(),
+    };
+    pellicle_capture::stream::attach(
         core,
-        "clipfall-recorder",
-        pw::properties::properties! {
-            *pw::keys::MEDIA_TYPE => "Video",
-            *pw::keys::MEDIA_CATEGORY => "Capture",
-            *pw::keys::MEDIA_ROLE => "Screen",
-        },
-    )?;
-    let (p1, p2) = (pipe.clone(), pipe.clone());
-    let (ml1, ml2) = (mainloop.clone(), mainloop.clone());
-    let (sh1, sh2) = (shared.clone(), shared.clone());
-    let streamed = Rc::new(RefCell::new(false));
-    let streamed2 = streamed.clone();
-    let stopping2 = stopping.clone();
-    let listener = stream
-        .add_local_listener_with_user_data(())
-        .state_changed(move |_, _, _old, new| match new {
-            pw::stream::StreamState::Streaming => *streamed2.borrow_mut() = true,
-            pw::stream::StreamState::Error(e) => {
-                fail(&sh1, format!("screen capture stream failed: {e}"));
-                ml1.quit();
-            }
-            pw::stream::StreamState::Unconnected if *streamed2.borrow() && !stopping2.get() => {
-                fail(&sh1, "screen sharing ended".into());
-                ml1.quit();
-            }
-            _ => {}
-        })
-        .param_changed(move |stream, _, id, param| {
-            let Some(param) = param else { return };
-            if id != spa::param::ParamType::Format.as_raw() {
-                return;
-            }
-            let mut info = spa::param::video::VideoInfoRaw::default();
-            if info.parse(param).is_err() {
-                return;
-            }
-            let mut p = p1.borrow_mut();
-            p.reset();
-            p.ready = false;
-            let Some((needs_fixation, mods)) = modifier_prop(param) else {
-                // No modifier: the compositor chose our shared-memory offer.
-                p.size = (info.size().width, info.size().height);
-                p.shm = true;
-                p.settle(None);
-                p.ready = true;
-                tracing::info!(
-                    "native recorder: {}x{} {:?} in shared memory (CPU copy)",
-                    p.size.0,
-                    p.size.1,
-                    info.format()
-                );
-                let (b, m) = (buffers_pod(true), header_meta_pod());
-                let mut params = [
-                    Pod::from_bytes(&b).expect("pod"),
-                    Pod::from_bytes(&m).expect("pod"),
-                ];
-                let _ = stream.update_params(&mut params);
-                return;
-            };
-            p.shm = false;
-            p.size = (info.size().width, info.size().height);
-            p.fourcc = if info.format() == VideoFormat::BGRA {
-                egl::DRM_FORMAT_ARGB8888
-            } else {
-                egl::DRM_FORMAT_XRGB8888
-            };
-            if needs_fixation {
-                let b = format_pod(info.format(), &mods[..1], true, p.settings.fps);
-                let mut params = [Pod::from_bytes(&b).expect("pod")];
-                let _ = stream.update_params(&mut params);
-                return;
-            }
-            p.modifier = mods[0];
-            p.settle(Some(mods[0]));
-            p.ready = true;
-            tracing::info!(
-                "native recorder: {}x{} {:?} modifier {:#x}",
-                p.size.0,
-                p.size.1,
-                info.format(),
-                p.modifier
-            );
-            let (b, m) = (buffers_pod(false), header_meta_pod());
-            let mut params = [
-                Pod::from_bytes(&b).expect("pod"),
-                Pod::from_bytes(&m).expect("pod"),
-            ];
-            let _ = stream.update_params(&mut params);
-        })
-        .process(move |stream, _| {
-            let Some(mut buf) = stream.dequeue_buffer() else {
-                return;
-            };
-            let pts_ns = buf
-                .find_meta::<spa::buffer::meta::MetaHeader>()
-                .map(|h| h.pts());
-            let datas = buf.datas_mut();
-            if datas.is_empty() {
-                return;
-            }
-            let mut p = p2.borrow_mut();
-            if !p.ready {
-                return;
-            }
-            let r = match datas[0].type_() {
-                spa::buffer::DataType::DmaBuf if !p.shm => {
-                    let planes: Vec<egl::Plane> = datas
-                        .iter()
-                        .map(|d| egl::Plane {
-                            fd: d.fd(),
-                            offset: d.chunk().offset(),
-                            stride: d.chunk().stride() as u32,
-                        })
-                        .collect();
-                    p.frame(backend::Pixels::DmaBuf(&planes), pts_ns)
-                }
-                spa::buffer::DataType::MemFd | spa::buffer::DataType::MemPtr if p.shm => {
-                    let d = &mut datas[0];
-                    let (offset, stride, size) = (
-                        d.chunk().offset(),
-                        d.chunk().stride().max(0) as u32,
-                        d.chunk().size() as usize,
-                    );
-                    let need = stride as usize * p.size.1 as usize;
-                    if size < need || stride < p.size.0 * 4 {
-                        return; // empty or damaged-only buffer
-                    }
-                    let base = if d.type_() == spa::buffer::DataType::MemPtr {
-                        d.data().map(|s| s.as_ptr())
-                    } else {
-                        let fd = d.fd();
-                        let (mapoffset, maxsize) =
-                            (d.as_raw().mapoffset, d.as_raw().maxsize as usize);
-                        p.map(fd, mapoffset, maxsize)
-                            .map(|b| unsafe { b.add(mapoffset as usize) })
-                    };
-                    let Some(base) = base else { return };
-                    // SAFETY: the buffer stays queued with us until this callback returns.
-                    let data =
-                        unsafe { std::slice::from_raw_parts(base.add(offset as usize), need) };
-                    p.frame(backend::Pixels::Shm { data, stride }, pts_ns)
-                }
-                _ => return,
-            };
-            match r {
-                Ok(()) => p.errors = 0,
-                Err(e) => {
-                    p.errors += 1;
-                    if p.errors == 1 {
-                        tracing::warn!("native recorder frame: {e:#}");
-                    }
-                    if p.errors >= MAX_CONSECUTIVE_ERRORS {
-                        fail(&sh2, format!("{e:#}"));
-                        ml2.quit();
-                    }
-                }
-            }
-        })
-        .register()?;
-
-    let fps = pipe.borrow().settings.fps;
-    let mut fmts: Vec<Vec<u8>> = Vec::new();
-    if !ar.is_empty() {
-        fmts.push(format_pod(VideoFormat::BGRA, &ar, false, fps));
-    }
-    if !xr.is_empty() {
-        fmts.push(format_pod(VideoFormat::BGRx, &xr, false, fps));
-    }
-    // Shared memory last: only when no DMA-BUF layout is shared with the
-    // compositor (another GPU, or a compositor without DMA-BUF screencast).
-    fmts.push(format_pod(VideoFormat::BGRx, &[], false, fps));
-    fmts.push(format_pod(VideoFormat::BGRA, &[], false, fps));
-    let mut params: Vec<&Pod> = fmts
-        .iter()
-        .map(|b| Pod::from_bytes(b).expect("pod"))
-        .collect();
-    stream.connect(
-        spa::utils::Direction::Input,
-        Some(node),
-        pw::stream::StreamFlags::AUTOCONNECT,
-        &mut params,
-    )?;
-
-    Ok((stream, listener))
+        Target { node, serial: None },
+        config,
+        sink,
+        Some(on_error),
+    )
 }
 
 #[cfg(test)]

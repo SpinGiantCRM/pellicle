@@ -424,6 +424,9 @@ struct Held {
     lease: Option<Lease>,
 }
 
+/// Called with the reason when a stream fails or ends.
+pub type OnError = Box<dyn Fn(&str)>;
+
 struct State<S> {
     sink: S,
     config: Config,
@@ -435,12 +438,17 @@ struct State<S> {
     next_hold: u64,
     errors: Vec<String>,
     closing: bool,
+    on_error: Option<OnError>,
 }
 
 impl<S: Sink> State<S> {
     fn fail(&mut self, error: impl std::fmt::Display) {
+        let error = error.to_string();
+        if let Some(f) = &self.on_error {
+            f(&error);
+        }
         if self.errors.len() < 16 {
-            self.errors.push(error.to_string());
+            self.errors.push(error);
         }
     }
 
@@ -891,34 +899,74 @@ impl std::os::fd::AsRawFd for WakeFd {
     }
 }
 
-/// Run a stream until `keep_going` returns false, the sink fails, or the
-/// stream ends. `keep_going` gets the sink and the counters after every loop
-/// wake-up (at least every 100 ms, sooner with `Config::wake`); check the
-/// portal session's `closed()` there.
-///
-/// Returns the sink and the stream's counters.
-pub fn run<S: Sink + 'static>(
-    remote: OwnedFd,
+/// A stream attached to a PipeWire core the caller owns (and whose loop the
+/// caller runs). Several can share one loop, e.g. one per monitor.
+pub struct Attached<'c, S: Sink + 'static> {
+    stream: pw::stream::StreamBox<'c>,
+    listener: Option<pw::stream::StreamListener<Rc<RefCell<State<S>>>>>,
+    state: Rc<RefCell<State<S>>>,
+}
+
+impl<S: Sink + 'static> Attached<'_, S> {
+    /// The first error the stream hit, if any (it stops delivering then).
+    pub fn error(&self) -> Option<String> {
+        self.state.borrow().errors.first().cloned()
+    }
+
+    /// Run `f` with the sink and the counters.
+    pub fn with_sink<R>(&self, f: impl FnOnce(&mut S, &Stats) -> R) -> R {
+        let mut guard = self.state.borrow_mut();
+        let s = &mut *guard;
+        f(&mut s.sink, &s.stats)
+    }
+
+    /// Requeue held buffers the sink has released ([`Sink::take_releases`]).
+    /// Also done at the start of every `process`; call it from the loop when
+    /// releases can happen between frames.
+    pub fn release_held(&self) {
+        self.state.borrow_mut().release_held(&self.stream);
+    }
+
+    /// Disconnect, returning the sink, the counters and the first error.
+    pub fn close(mut self) -> (S, Stats, Option<String>) {
+        {
+            let mut s = self.state.borrow_mut();
+            s.closing = true;
+            s.release_all(&self.stream);
+        }
+        let _ = self.stream.disconnect();
+        drop(self.listener.take());
+        let state = self.state.clone();
+        drop(self);
+        let state = match Rc::try_unwrap(state) {
+            Ok(cell) => cell.into_inner(),
+            Err(_) => unreachable!("the stream listener held the only other reference"),
+        };
+        let error = state.errors.first().cloned();
+        (state.sink, state.stats, error)
+    }
+}
+
+/// Attach a stream for `target` to `core` (a core connected with the portal
+/// session's PipeWire fd). Frames reach `sink` while the caller runs the
+/// core's loop. `on_error` is called when the stream fails or ends, so a
+/// caller running `MainLoop::run` can quit it.
+pub fn attach<'c, S: Sink + 'static>(
+    core: &'c pw::core::Core,
     target: Target,
     config: Config,
     sink: S,
-    mut keep_going: impl FnMut(&mut S, &Stats) -> bool,
-) -> Result<(S, Stats)> {
+    on_error: Option<OnError>,
+) -> Result<Attached<'c, S>> {
     if config.dmabuf.iter().all(|(_, m)| m.is_empty()) && config.shm.is_empty() {
         bail!("Nothing to offer: no DMA-BUF modifiers and no shared-memory formats");
     }
-    static INIT: std::sync::Once = std::sync::Once::new();
-    INIT.call_once(pw::init);
-
     let syncobjs = match &config.explicit_sync {
         Some(node) => Some(Rc::new(
             Syncobjs::open(node).context("opening the render node for explicit sync")?,
         )),
         None => None,
     };
-    let mainloop = pw::main_loop::MainLoopRc::new(None)?;
-    let context = pw::context::ContextRc::new(&mainloop, None)?;
-    let core = context.connect_fd_rc(remote, None)?;
     let mut props = properties! {
         *pw::keys::MEDIA_TYPE => "Video",
         *pw::keys::MEDIA_CATEGORY => "Capture",
@@ -928,11 +976,10 @@ pub fn run<S: Sink + 'static>(
     if let Some(serial) = target.serial {
         props.insert(*pw::keys::TARGET_OBJECT, serial.to_string());
     }
-    let stream = pw::stream::StreamBox::new(&core, &config.name, props)?;
+    let stream = pw::stream::StreamBox::new(core, &config.name, props)?;
     let fps = config.max_fps;
     let explicit = syncobjs.is_some();
     let damage_wanted = config.damage;
-    let tick = Duration::from_secs_f64(1.0 / fps.max(1) as f64).min(Duration::from_millis(100));
     let offers: Vec<Vec<u8>> = config
         .dmabuf
         .iter()
@@ -941,16 +988,6 @@ pub fn run<S: Sink + 'static>(
         .chain(config.shm.iter().map(|f| format_pod(*f, &[], false, fps)))
         .collect();
     let delivery = config.delivery;
-    let wake: Vec<_> = config
-        .wake
-        .iter()
-        .map(|fd| {
-            mainloop
-                .loop_()
-                .add_io(WakeFd(*fd), spa::support::system::IoFlags::IN, |_| {})
-        })
-        .collect();
-
     let shared = Rc::new(RefCell::new(State {
         sink,
         config,
@@ -962,17 +999,8 @@ pub fn run<S: Sink + 'static>(
         next_hold: 0,
         errors: Vec::new(),
         closing: false,
+        on_error,
     }));
-
-    let failed = shared.clone();
-    let _core_listener = core
-        .add_listener_local()
-        .error(move |_, _, code, message| {
-            failed
-                .borrow_mut()
-                .fail(format!("PipeWire connection failed ({code}): {message}"));
-        })
-        .register();
 
     let listener = stream
         .add_local_listener_with_user_data(shared.clone())
@@ -1137,37 +1165,70 @@ pub fn run<S: Sink + 'static>(
         pw::stream::StreamFlags::AUTOCONNECT | pw::stream::StreamFlags::MAP_BUFFERS,
         &mut params,
     )?;
+    Ok(Attached {
+        stream,
+        listener: Some(listener),
+        state: shared,
+    })
+}
 
+/// Run a stream on its own loop until `keep_going` returns false, the sink
+/// fails, or the stream ends. `keep_going` gets the sink and the counters
+/// after every loop wake-up (at least every 100 ms, sooner with
+/// `Config::wake`); check the portal session's `closed()` there.
+///
+/// Returns the sink and the stream's counters.
+pub fn run<S: Sink + 'static>(
+    remote: OwnedFd,
+    target: Target,
+    config: Config,
+    sink: S,
+    mut keep_going: impl FnMut(&mut S, &Stats) -> bool,
+) -> Result<(S, Stats)> {
+    static INIT: std::sync::Once = std::sync::Once::new();
+    INIT.call_once(pw::init);
+    let tick =
+        Duration::from_secs_f64(1.0 / config.max_fps.max(1) as f64).min(Duration::from_millis(100));
+    let wake_fds = config.wake.clone();
+    let mainloop = pw::main_loop::MainLoopRc::new(None)?;
+    let context = pw::context::ContextRc::new(&mainloop, None)?;
+    let core = context.connect_fd_rc(remote, None)?;
+    let attached = attach(&core, target, config, sink, None)?;
+    let failed = attached.state.clone();
+    let core_listener = core
+        .add_listener_local()
+        .error(move |_, _, code, message| {
+            failed
+                .borrow_mut()
+                .fail(format!("PipeWire connection failed ({code}): {message}"));
+        })
+        .register();
+    let wake: Vec<_> = wake_fds
+        .iter()
+        .map(|fd| {
+            mainloop
+                .loop_()
+                .add_io(WakeFd(*fd), spa::support::system::IoFlags::IN, |_| {})
+        })
+        .collect();
     loop {
         mainloop.loop_().iterate(pw::loop_::Timeout::Finite(tick));
-        let mut guard = shared.borrow_mut();
-        let s = &mut *guard;
-        if !s.errors.is_empty() {
+        if attached.error().is_some() {
             break;
         }
-        let go = keep_going(&mut s.sink, &s.stats);
-        s.release_held(&stream);
+        let go = attached.with_sink(|sink, stats| keep_going(sink, stats));
+        attached.release_held();
         if !go {
             break;
         }
     }
-    {
-        let mut s = shared.borrow_mut();
-        s.closing = true;
-        s.release_all(&stream);
-    }
-    let _ = stream.disconnect();
-    drop(listener);
     drop(wake);
-    drop(stream);
-    let errors = std::mem::take(&mut shared.borrow_mut().errors);
-    let state = Rc::try_unwrap(shared)
-        .map_err(|_| anyhow::anyhow!("stream state still shared"))?
-        .into_inner();
-    if let Some(first) = errors.first() {
-        bail!("{first}");
+    drop(core_listener);
+    let (sink, stats, error) = attached.close();
+    if let Some(e) = error {
+        bail!("{e}");
     }
-    Ok((state.sink, state.stats))
+    Ok((sink, stats))
 }
 
 fn handle<S: Sink>(s: &mut State<S>, mut buf: RawBuf, stream: &pw::stream::Stream) {

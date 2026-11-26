@@ -16,6 +16,7 @@ tokio.workspace = true
 chrono.workspace = true
 libc.workspace = true
 pellicle-gamecap.workspace = true
+pellicle-capture.workspace = true
 ashpd = { version = "0.14", default-features = false, features = ["tokio", "screencast"] }
 pipewire = "0.10"
 libloading = "0.9"
