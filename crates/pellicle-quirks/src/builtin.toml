@@ -14,10 +14,10 @@ schema = 1
 
 [[quirk]]
 id = "hyprland-xdph"
-note = "xdph has no SyncTimeline (requesting it fails buffer allocation); Hyprland signals ready after its EGL fence, so buffers arrive finished. Cursor modes: hidden and embedded only. Output size is physical; mapping_id names the connector. Any monitor stream blocks direct scanout for that monitor."
+note = "xdph has no SyncTimeline (requesting it fails buffer allocation). Hyprland's source signals ready after its EGL fence, so buffers should arrive finished, but that is unmeasured (NVIDIA fence export too), so the implicit fence wait stays on. Cursor modes: hidden and embedded only. Output size is physical; mapping_id names the connector. Any monitor stream blocks direct scanout for that monitor."
 match = { compositor = "hyprland" }
 explicit_sync = false
-acquire_wait_needed = false
+acquire_wait_needed = true
 cursor_modes = ["hidden", "embedded"]
 output_match = "mapping_id"
 blocks_direct_scanout = true

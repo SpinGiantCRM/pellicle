@@ -32,10 +32,13 @@ Using it from an app: [docs/INTEGRATION.md](docs/INTEGRATION.md).
 
 ## Requirements
 
-Linux with a Wayland compositor and xdg-desktop-portal (tested on Hyprland 0.57 with
-xdg-desktop-portal-hyprland 1.5, and on KDE Plasma 6.7/6.8), PipeWire 0.3.65+,
-FFmpeg 7+ (libavcodec/libavformat), and an NVIDIA (NVENC) or AMD/Intel (VA-API) GPU.
-Rust 1.95 or newer.
+Linux with a Wayland compositor and xdg-desktop-portal, PipeWire 0.3.65+, the FFmpeg
+libraries (libavcodec/libavformat) for recording, and an NVIDIA (NVENC) or AMD/Intel
+(VA-API) GPU. Rust 1.95 or newer.
+
+The code it came from ran on Hyprland 0.57 with xdg-desktop-portal-hyprland 1.5
+(Clipfall, Nanoleaf) and KDE Plasma 6.7/6.8 (Nanoleaf). pellicle's own builds have
+not had a live desktop run yet.
 
 ## Building
 

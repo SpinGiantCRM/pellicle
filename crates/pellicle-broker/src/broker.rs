@@ -89,8 +89,10 @@ pub struct Broker {
     clients: BTreeMap<u64, Client>,
     next_client: u64,
     allow: AllowList,
-    consent_tx: mpsc::Sender<(u64, Result<bool, String>)>,
-    consent_rx: mpsc::Receiver<(u64, Result<bool, String>)>,
+    consent_tx: mpsc::Sender<(u64, Identity, Result<bool, String>)>,
+    consent_rx: mpsc::Receiver<(u64, Identity, Result<bool, String>)>,
+    /// Identities with a prompt on screen (one prompt per app at a time).
+    asking: HashSet<Identity>,
     tokens: TokenStore,
     // While streaming:
     key: Option<Key>,
@@ -173,6 +175,7 @@ impl Broker {
             allow,
             consent_tx,
             consent_rx,
+            asking: HashSet::new(),
             tokens,
             key: None,
             quirks: quirks::Quirks::default(),
@@ -390,29 +393,25 @@ impl Broker {
                 }
             }
         }
-        while let Ok((id, answer)) = self.consent_rx.try_recv() {
-            let who = self.clients.get(&id).and_then(|c| c.who.clone());
-            match (answer, who) {
-                (Ok(true), Some(who)) => {
-                    if let Err(e) = self.allow.allow(&who) {
-                        tracing::warn!("remembering approval: {e}");
-                    }
-                    self.activate(id);
-                }
-                (Ok(false), _) => {
-                    self.reject(id, "the user didn't allow this app to see the screen")
-                }
-                (Err(e), Some(who)) => self.reject(
-                    id,
-                    &format!(
-                        "couldn't ask for permission ({e}); approve with: pellicle-broker allow {}",
-                        match &who {
-                            Identity::Exe(p) => p.display().to_string(),
-                            Identity::Flatpak(id) => format!("--flatpak {id}"),
-                        }
-                    ),
-                ),
-                _ => self.reject(id, "unidentified client"),
+        while let Ok((id, who, answer)) = self.consent_rx.try_recv() {
+            self.asking.remove(&who);
+            // Remember the answer even if the app stopped waiting for it.
+            if answer == Ok(true)
+                && let Err(e) = self.allow.allow(&who)
+            {
+                tracing::warn!("remembering approval: {e}");
+            }
+            // Every waiting connection of that app gets the answer.
+            let waiting: Vec<u64> = self
+                .clients
+                .iter()
+                .filter(|(cid, c)| {
+                    **cid == id || (c.phase == Phase::Asking && c.who.as_ref() == Some(&who))
+                })
+                .map(|(cid, _)| *cid)
+                .collect();
+            for id in waiting {
+                self.answer(id, &who, &answer);
             }
         }
         let now = Instant::now();
@@ -462,16 +461,36 @@ impl Broker {
                 let Some(who) = c.who.clone() else {
                     return self.reject(id, "unidentified client");
                 };
-                if self.allow.allows(&who) {
+                if h.probe {
+                    let answer = if !self.allow.allows(&who) {
+                        Msg::Reject {
+                            reason: "not approved yet".into(),
+                        }
+                    } else if let Some(reason) = self.key.as_ref().and(self.mismatch(id)) {
+                        Msg::Reject { reason }
+                    } else {
+                        Msg::Welcome {
+                            version: proto::VERSION,
+                            sharing: self.active().next().is_some(),
+                        }
+                    };
+                    self.send(id, &answer, &[]);
+                    self.drop_client(id);
+                } else if self.allow.allows(&who) {
                     self.activate(id);
+                } else if !h.ask {
+                    self.reject(id, "not approved yet");
+                } else if self.asking.contains(&who) {
+                    c.phase = Phase::Asking;
                 } else {
                     c.phase = Phase::Asking;
+                    self.asking.insert(who.clone());
                     let tx = self.consent_tx.clone();
-                    // SAFETY: dup of our own pipe's write end for the thread.
+                    // The thread wakes the loop through its own copy of the pipe.
                     let wake = self.wake_write.try_clone().ok();
                     std::thread::spawn(move || {
                         let answer = consent::ask(&h.app, &who, CONSENT_TIMEOUT);
-                        let _ = tx.send((id, answer));
+                        let _ = tx.send((id, who, answer));
                         if let Some(w) = wake {
                             // SAFETY: one byte to our own non-blocking pipe.
                             unsafe {
@@ -517,6 +536,23 @@ impl Broker {
                 }
             }
             _ => {}
+        }
+    }
+
+    fn answer(&mut self, id: u64, who: &Identity, answer: &Result<bool, String>) {
+        match answer {
+            Ok(true) => self.activate(id),
+            Ok(false) => self.reject(id, "the user didn't allow this app to see the screen"),
+            Err(e) => self.reject(
+                id,
+                &format!(
+                    "couldn't ask for permission ({e}); approve with: pellicle-broker allow {}",
+                    match who {
+                        Identity::Exe(p) => p.display().to_string(),
+                        Identity::Flatpak(id) => format!("--flatpak {id}"),
+                    }
+                ),
+            ),
         }
     }
 
@@ -786,7 +822,7 @@ impl Broker {
             max_fps,
             shm: Vec::new(),
             dmabuf,
-            wait_implicit: false,
+            wait_implicit: self.quirks.acquire_wait_needed,
             delivery: stream::Delivery::Newest,
             max_held: MAX_HELD,
             wake: vec![self.epoll.as_raw_fd()],
@@ -1013,6 +1049,8 @@ mod tests {
             output: String::new(),
             max_fps: 60,
             allow_picker: false,
+            ask: false,
+            probe: false,
             formats: vec![(PixelFormat::Bgra.fourcc(), vec![0])],
         });
         proto::send(fd.as_raw_fd(), &hello, &[]).unwrap();
@@ -1198,6 +1236,101 @@ mod tests {
         let c = client(&s, Demand::Every);
         s.broker.service();
         assert!(matches!(next(&c).0, Msg::Reject { reason } if reason.contains("can't import")));
+    }
+
+    #[test]
+    fn a_probe_is_answered_without_starting_anything() {
+        let mut s = setup("probe");
+        let fd = proto::connect(&s.dir.join("broker.sock")).unwrap();
+        let hello = Msg::Hello(Hello {
+            version: proto::VERSION,
+            app: "probe".into(),
+            demand: Demand::Every,
+            cursor: Cursor::Hidden,
+            output: String::new(),
+            max_fps: 60,
+            allow_picker: false,
+            ask: false,
+            probe: true,
+            formats: vec![],
+        });
+        proto::send(fd.as_raw_fd(), &hello, &[]).unwrap();
+        s.broker.service();
+        assert!(matches!(next(&fd).0, Msg::Welcome { .. }));
+        assert!(
+            s.broker.clients.is_empty(),
+            "a probe never becomes a client"
+        );
+    }
+
+    #[test]
+    fn the_client_library_feeds_a_sink_and_releases() {
+        struct Count {
+            frames: u32,
+            size: Option<(u32, u32)>,
+            planes: usize,
+        }
+        impl stream::Sink for Count {
+            fn format(&mut self, i: Option<&stream::FormatInfo>) {
+                self.size = i.map(|i| (i.width, i.height));
+            }
+            fn frame(&mut self, f: &stream::Frame<'_>) -> Result<()> {
+                self.frames += 1;
+                self.planes = f.planes.len();
+                Ok(())
+            }
+        }
+        let mut s = setup("client");
+        // SAFETY: the test owns this process's environment.
+        unsafe { std::env::set_var("PELLICLE_BROKER_SOCKET", s.dir.join("broker.sock")) };
+        let request = crate::Request {
+            app: "lib".into(),
+            demand: Demand::Every,
+            cursor: Cursor::Hidden,
+            output: String::new(),
+            max_fps: 60,
+            allow_picker: false,
+            formats: vec![(PixelFormat::Bgra, vec![0])],
+        };
+        let app = std::thread::spawn(move || {
+            let c = crate::client::connect(&request, false, Duration::from_secs(5)).unwrap();
+            let (sink, result) = crate::client::run(
+                c,
+                Count {
+                    frames: 0,
+                    size: None,
+                    planes: 0,
+                },
+                |c, _| c.frames < 1,
+            );
+            result.unwrap();
+            sink
+        });
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while s.broker.active().next().is_none() {
+            assert!(Instant::now() < deadline);
+            s.broker.service();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        s.broker.key = Some(Key {
+            cursor: Cursor::Hidden,
+        });
+        let info = info();
+        s.broker.format(Some(&info));
+        assert!(feed(&mut s.broker, &info, &memfd(), 9));
+        let mut released = Vec::new();
+        while released.is_empty() {
+            assert!(Instant::now() < deadline, "never released");
+            s.broker.service();
+            released = s.broker.take_releases();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(released, vec![HoldId(9)]);
+        let sink = app.join().unwrap();
+        assert_eq!(
+            (sink.frames, sink.size, sink.planes),
+            (1, Some((64, 32)), 1)
+        );
     }
 
     #[test]

@@ -35,14 +35,14 @@ third-party code inside the shared broker.
 | --- | --- | --- |
 | `pellicle-quirks` | Compositor/portal/driver detection and the quirk table (built-in data + user override file) | Nanoleaf `compositor.rs`, `hyprland.rs`; new table |
 | `pellicle-capture` | Portal ScreenCast session, restore tokens, PipeWire stream, format/modifier negotiation, buffer validation, DMA-BUF frame handles with sync info, output matching | Nanoleaf `portal.rs`, `permission.rs`, PipeWire setup in `main.rs`, `screens.rs`; Clipfall `lib.rs::portal`, `capture.rs` negotiation |
-| `pellicle-gpu` | Optional helpers: Vulkan (wgpu/ash) DMA-BUF import with an import cache, implicit sync_file waits, DRM syncobj timelines | Nanoleaf `linux-gpu` (generic part only; `process::exit` replaced by errors) |
+| `pellicle-gpu` (planned) | Optional Vulkan (wgpu/ash) DMA-BUF import with an import cache | Nanoleaf `linux-gpu` (generic part). Sync (sync_file waits, DRM syncobj timelines) already lives in `pellicle-capture` |
 | `pellicle-gamecap` | Game-capture wire protocol, socket transport, anti-cheat list and capture policy | Clipfall `crates/gamecap` |
 | `pellicle-vklayer` | Implicit Vulkan layer (cdylib) | Clipfall `crates/vklayer` |
 | `pellicle-glcap` | OpenGL LD_PRELOAD shim + launcher | Clipfall `crates/glcap` |
 | `pellicle-recorder` | Encoders (NVENC via CUDA, VA-API), constant-rate frame grid, replay ring with disk spill, MKV mux, session writer, audio tracks, window capture, game ingest | Clipfall `crates/recorder` |
-| `pellicle-broker` | Shared-stream broker daemon and its client (later) | new |
+| `pellicle-broker` | Shared-stream broker daemon and its client | new |
 
-Nanoleaf depends on `pellicle-capture` (+ `pellicle-gpu`, `pellicle-quirks`). Clipfall
+Nanoleaf depends on `pellicle-capture` and `pellicle-broker` (later `pellicle-gpu`). Clipfall
 depends on `pellicle-recorder`, which builds on the rest. The zone sampler, colour
 policy and USB code stay in Nanoleaf; the daemon, HTTP API, library and policy UI
 stay in Clipfall. KWin ScreenShot2 stays in Nanoleaf (it is not a stream).
@@ -118,12 +118,13 @@ after a re-probe is a config change, not a rebuild of every app. Unknown version
 resolve to the safest behaviour (implicit sync, colour unverified). Resolved quirks
 are attached to every stream as metadata; consumers decide whether to refuse.
 
-Seed entries (all verified on the author's machine unless noted):
+Seed entries (from measurements on the author's machine and upstream source; each entry's `note` says which):
 1. Detection: a live Hyprland IPC socket wins over an `org.kde.KWin` bus name (a
    nested KWin inside Hyprland owns that name).
 2. Hyprland 0.57 + xdph 1.5: implicit sync only; requesting SyncTimeline fails
-   buffer allocation. Buffers arrive already rendered (Hyprland signals ready after
-   its EGL fence), so no acquire wait is needed.
+   buffer allocation. Hyprland's source signals ready after its EGL fence, so
+   buffers should arrive finished; until that is measured (and NVIDIA's fence
+   export checked) the implicit fence wait stays on.
 3. xdph 1.5 negotiates `maxFramerate` (clamped by `screencopy:max_fps`, default
    120) but can deliver above it (51/s at max 30, 86/s at max 60, measured
    2026-11-26). Enforce per-consumer rates downstream.

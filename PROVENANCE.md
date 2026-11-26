@@ -47,14 +47,19 @@ Source: `SpinGiantCRM/Nanoleaf-Screen-Mirror-for-KDE`, branch
 
 | Nanoleaf path | pellicle path |
 | --- | --- |
-| `native/stream-probe/src/{portal,permission,compositor,cadence,frame}.rs` | `crates/pellicle-capture/src/` |
-| `native/app/src/{hyprland,screens}.rs` | `crates/pellicle-capture/src/` |
-| PipeWire stream setup from `native/stream-probe/src/main.rs` | `crates/pellicle-capture/src/stream.rs` |
-| `native/linux-gpu/src/{lib,timeline}.rs` (DMA-BUF import, sync) | `crates/pellicle-gpu/src/` |
+| `native/stream-probe/src/portal.rs` | `crates/pellicle-capture/src/portal.rs` (cursor, token and handle prefix now from the app) |
+| `native/stream-probe/src/permission.rs` | `crates/pellicle-capture/src/tokens.rs` (directory from the app; same file names) |
+| `native/stream-probe/src/frame.rs` | `crates/pellicle-capture/src/cpu.rs` |
+| `native/app/src/screens.rs` | `crates/pellicle-capture/src/outputs.rs` |
+| PipeWire stream setup and buffer checks from `native/stream-probe/src/main.rs` | `crates/pellicle-capture/src/stream.rs`, merged with Clipfall's modifier fixation from `crates/recorder/src/capture.rs` |
+| `native/linux-gpu/src/timeline.rs`, `wait_producer` from `lib.rs` | `crates/pellicle-capture/src/sync.rs` (render node from the app; no `process::exit`) |
+| `native/stream-probe/src/compositor.rs`, `native/app/src/hyprland.rs` | `crates/pellicle-quirks/src/detect.rs`; the version gates became entries in `builtin.toml` |
 | `docs/{HYPRLAND_COMPATIBILITY,KWIN_6_8_COMPATIBILITY,STREAMING_ADOPTION,RUST_STREAM_VULKAN,DAMAGE_METADATA_AUDIT,CAPTURE_FRESHNESS,GPU_WAIT_BATCHING}.md` | `docs/history/nanoleaf/` |
 
-Nanoleaf's zone sampler (`gpu-probe`, `core::sampling`), colour pipeline, USB code
-and KWin ScreenShot2 backend stay in Nanoleaf.
+Nanoleaf's zone sampler (`gpu-probe`, `core::sampling`), the Vulkan DMA-BUF import
+and import cache in `linux-gpu` (a later `pellicle-gpu` crate may take the generic
+part), the colour pipeline, USB code and the KWin ScreenShot2 backend stay in
+Nanoleaf.
 
 `stream-probe`'s format and consumer code adapts pipewire-rs
 `examples/streams.rs` (MIT); see `THIRD_PARTY_NOTICES.md`.

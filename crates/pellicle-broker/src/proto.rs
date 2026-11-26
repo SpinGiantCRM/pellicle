@@ -63,6 +63,11 @@ pub struct Hello {
     pub max_fps: u32,
     /// The broker may show the portal's picker if it has no permission yet.
     pub allow_picker: bool,
+    /// Ask the user if this app isn't approved yet (false: just say no).
+    pub ask: bool,
+    /// Only ask whether this app could share now (Welcome or Reject, then
+    /// the broker hangs up; nothing is started).
+    pub probe: bool,
     /// DRM fourccs with the modifiers the client can import.
     pub formats: Vec<(u32, Vec<u64>)>,
 }
@@ -254,6 +259,8 @@ impl Msg {
                 w.str(&h.output);
                 w.u32(h.max_fps);
                 w.u8(h.allow_picker as u8);
+                w.u8(h.ask as u8);
+                w.u8(h.probe as u8);
                 w.u32(h.formats.len().min(8) as u32);
                 for (fourcc, mods) in h.formats.iter().take(8) {
                     w.u32(*fourcc);
@@ -373,6 +380,8 @@ impl Msg {
                     let output = r.str()?;
                     let max_fps = r.u32()?;
                     let allow_picker = r.u8()? != 0;
+                    let ask = r.u8()? != 0;
+                    let probe = r.u8()? != 0;
                     let n = r.u32()? as usize;
                     if n > 8 {
                         return None;
@@ -395,6 +404,8 @@ impl Msg {
                         output,
                         max_fps,
                         allow_picker,
+                        ask,
+                        probe,
                         formats,
                     })
                 }
@@ -709,6 +720,8 @@ mod tests {
             output: "DP-1".into(),
             max_fps: 60,
             allow_picker: false,
+            ask: true,
+            probe: false,
             formats: vec![(0x3432_5241, vec![0, 0x0300_0000_0060_6014])],
         }));
         round(Msg::Hello(Hello {
@@ -719,6 +732,8 @@ mod tests {
             output: String::new(),
             max_fps: 60,
             allow_picker: true,
+            ask: false,
+            probe: true,
             formats: vec![],
         }));
         round(Msg::Pull);

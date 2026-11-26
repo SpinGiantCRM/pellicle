@@ -19,7 +19,8 @@ and, for the configured codecs, `packaging/notices/opus-COPYING` and
 ## PipeWire Rust example
 
 The PipeWire stream setup in `crates/pellicle-capture` (from Nanoleaf's `stream-probe`) adapts the PipeWire
-Rust `examples/streams.rs` example.
+Rust `examples/streams.rs` example, and its raw buffer accessors (`RawBuf` in
+`stream.rs`) follow pipewire-rs' `Buffer::datas_mut` and `Buffer::find_meta`.
 Source: https://gitlab.freedesktop.org/pipewire/pipewire-rs/-/blob/master/pipewire/examples/streams.rs
 
 Copyright The pipewire-rs Contributors.

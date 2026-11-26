@@ -37,6 +37,8 @@ pub enum ConnectError {
     NoBroker(std::io::Error),
     /// The broker said no, and why (not approved, other monitor, cursor...).
     Rejected(String),
+    /// Still waiting for the user to approve this app.
+    Pending,
     Protocol(String),
 }
 
@@ -45,6 +47,7 @@ impl std::fmt::Display for ConnectError {
         match self {
             ConnectError::NoBroker(e) => write!(f, "no pellicle broker: {e}"),
             ConnectError::Rejected(r) => write!(f, "the pellicle broker declined: {r}"),
+            ConnectError::Pending => write!(f, "waiting for the user to approve this app"),
             ConnectError::Protocol(r) => write!(f, "pellicle broker protocol error: {r}"),
         }
     }
@@ -60,9 +63,25 @@ pub struct Connection {
     pending: Vec<(Msg, Vec<OwnedFd>)>,
 }
 
-/// Connect and wait for approval (up to `wait`; a first-time approval
-/// prompt can take as long as the user does).
-pub fn connect(request: &Request, wait: Duration) -> Result<Connection, ConnectError> {
+/// Connect and wait for approval, up to `wait`. With `ask`, an app the user
+/// hasn't approved yet gets a prompt (whose answer is remembered even if this
+/// call has given up waiting); without, it is turned away at once.
+pub fn connect(request: &Request, ask: bool, wait: Duration) -> Result<Connection, ConnectError> {
+    hello(request, ask, false, wait)
+}
+
+/// Whether this app could share right now (approved, and compatible with a
+/// running stream), without starting anything or prompting.
+pub fn could_share(request: &Request, wait: Duration) -> bool {
+    hello(request, false, true, wait).is_ok()
+}
+
+fn hello(
+    request: &Request,
+    ask: bool,
+    probe: bool,
+    wait: Duration,
+) -> Result<Connection, ConnectError> {
     let path = proto::socket_path().ok_or_else(|| {
         ConnectError::NoBroker(std::io::Error::other("XDG_RUNTIME_DIR is not set"))
     })?;
@@ -75,6 +94,8 @@ pub fn connect(request: &Request, wait: Duration) -> Result<Connection, ConnectE
         output: request.output.clone(),
         max_fps: request.max_fps,
         allow_picker: request.allow_picker,
+        ask,
+        probe,
         formats: request
             .formats
             .iter()
@@ -87,7 +108,7 @@ pub fn connect(request: &Request, wait: Duration) -> Result<Connection, ConnectE
     loop {
         let left = deadline.saturating_duration_since(Instant::now());
         if left.is_zero() {
-            return Err(ConnectError::Protocol("no answer from the broker".into()));
+            return Err(ConnectError::Pending);
         }
         if !readable(&fd, left) {
             continue;
@@ -166,14 +187,24 @@ fn pixel_format(fourcc: u32) -> Option<PixelFormat> {
 }
 
 /// Feed the shared stream to `sink` until `keep_going` returns false or the
-/// broker ends the stream (an error saying why; fall back to an own stream
-/// then, if that suits the app). Each frame is released back to the broker
-/// as soon as [`stream::Sink::frame`] returns.
+/// broker ends the stream. The sink always comes back, with `Err` saying why
+/// the stream ended early (so the app can carry on with its own stream).
+/// Each frame is released back to the broker as soon as
+/// [`stream::Sink::frame`] returns.
 pub fn run<S: stream::Sink>(
     connection: Connection,
     mut sink: S,
+    keep_going: impl FnMut(&mut S, &mut Control) -> bool,
+) -> (S, Result<()>) {
+    let result = feed(connection, &mut sink, keep_going);
+    (sink, result)
+}
+
+fn feed<S: stream::Sink>(
+    connection: Connection,
+    sink: &mut S,
     mut keep_going: impl FnMut(&mut S, &mut Control) -> bool,
-) -> Result<S> {
+) -> Result<()> {
     let Connection { fd, pending, .. } = connection;
     let mut info: Option<FormatInfo> = None;
     let mut slots: HashMap<u32, Slot> = HashMap::new();
@@ -281,8 +312,8 @@ pub fn run<S: stream::Sink>(
                 _ => {}
             }
         }
-        if !keep_going(&mut sink, &mut control) {
-            return Ok(sink);
+        if !keep_going(sink, &mut control) {
+            return Ok(());
         }
         if control.take_pull() {
             let _ = proto::send(fd.as_raw_fd(), &Msg::Pull, &[]);

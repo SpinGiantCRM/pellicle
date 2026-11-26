@@ -335,7 +335,7 @@ mod tests {
     #[test]
     fn hyprland_057_is_verified_implicit_sync() {
         let q = Table::builtin().resolve(&system(Family::Hyprland, Some("0.57.2"), None));
-        assert!(!q.explicit_sync && !q.acquire_wait_needed);
+        assert!(!q.explicit_sync && q.acquire_wait_needed);
         assert!(q.colour_contract_verified && q.sdr_under_hdr);
         assert_eq!(q.max_framerate, RateBehaviour::NegotiatedButExceeded);
         assert_eq!(q.output_match, OutputMatch::MappingId);
