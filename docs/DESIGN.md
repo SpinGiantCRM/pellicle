@@ -9,9 +9,9 @@ the screen twice.
 
 Status (2026-11-26): extraction done for Clipfall's recorder and Nanoleaf's portal
 and PipeWire capture; the quirk table and the broker exist and are tested without a
-compositor. Not yet done: a live end-to-end run on a desktop, the recorder's own
-screen path moved onto `pellicle-capture`, `pellicle-gpu`, the game-frame fast
-path and the extension layers. See [Roadmap](#roadmap).
+compositor, and the recorder's screen capture runs on `pellicle-capture`. Not yet
+done: a live end-to-end run on a desktop, the recorder as a broker client,
+`pellicle-gpu`, the game-frame fast path and the extension layers. See [Roadmap](#roadmap).
 
 ## Goals
 
@@ -248,7 +248,7 @@ broker-side hooks.
    caller-supplied; turn Nanoleaf's helper into library calls (no
    `process::exit`, no app-crate dependency).
 3. **Unify screen capture** — one `pellicle-capture` stream used by both the recorder
-   and Nanoleaf; quirk table wired in.
+   and Nanoleaf (recorder done, awaiting its live tests); quirk table wired in.
 4. **Share** — broker + client with demand policies (done, awaiting a live run),
    then the game-frame fast path pilot.
 5. **Extend** — L0 overrides, then L1 hooks after a spike on GLES vs Vulkan, L2/L3.

@@ -36,8 +36,11 @@ Changes made while copying:
   variable, the `clipfall-app` socket and policy paths, protocol version 3, and the
   PipeWire stream/thread names.
 
-Clipfall's recorder is still being optimised in Clipfall until Clipfall switches to
-pellicle. `scripts/sync-from-clipfall.sh` brings those changes across.
+Clipfall's recorder changes land in Clipfall first until Clipfall switches to
+pellicle; `scripts/sync-from-clipfall.sh` brings them across. Since 62f069c the
+recorder's screen stream is a pellicle-capture stream (`ScreenSink` in
+`capture.rs`): Clipfall patches to its old `screen_stream`, `format_pod`,
+`modifier_prop` or MemFd mapping won't apply and need porting by hand.
 
 ## Nanoleaf Screen Mirror
 
