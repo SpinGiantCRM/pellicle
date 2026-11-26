@@ -1,0 +1,57 @@
+# pellicle
+
+**Capture once, share with every app.** pellicle is a Linux capture and recording
+engine for Wayland. It captures a screen, a window or a game, and hands the frames
+to the apps that want them as zero-copy GPU buffers. It also records: hardware
+encoding, a replay buffer and clips.
+
+A pellicle mirror is the thin beam splitter inside cameras: one beam of light,
+shared by several paths, with almost nothing lost. That is the idea here. Today,
+each app that captures your screen makes the compositor draw its own copy of every
+frame; with pellicle, apps that want the same picture share one.
+
+> Status: early. The code is being brought over from
+> [Clipfall](https://github.com/SpinGiantCRM/Clipfall) (replay clips) and the
+> Nanoleaf screen mirror, which will both run on pellicle. Shared streams are the
+> first new feature. See [the design](docs/DESIGN.md) and
+> [where the code came from](PROVENANCE.md).
+
+## Crates
+
+| Crate | What it does |
+| --- | --- |
+| `pellicle-recorder` | Screen (portal + PipeWire), window and game capture; NVENC and VA-API encoding; replay ring with disk spill; MKV clips and sessions; audio tracks |
+| `pellicle-gamecap` | Game-capture protocol and socket, anti-cheat list and capture policy |
+| `pellicle-vklayer` | Vulkan layer that hands a game's frames to the recorder |
+| `pellicle-glcap` | The same for OpenGL games (`LD_PRELOAD` shim and launcher) |
+
+Coming next: `pellicle-capture` (portal and PipeWire screen capture as a small,
+GPU-stack-free library), `pellicle-gpu` (DMA-BUF import and sync helpers),
+`pellicle-quirks` (compositor and driver quirks as data) and `pellicle-broker`
+(one capture shared by several apps).
+
+## Requirements
+
+Linux with a Wayland compositor and xdg-desktop-portal (tested on Hyprland 0.57 with
+xdg-desktop-portal-hyprland 1.5, and on KDE Plasma 6.7/6.8), PipeWire 0.3.65+,
+FFmpeg 7+ (libavcodec/libavformat), and an NVIDIA (NVENC) or AMD/Intel (VA-API) GPU.
+Rust 1.95 or newer.
+
+## Building
+
+```bash
+cargo build --workspace
+```
+
+```bash
+cargo test --workspace
+```
+
+GPU and live-desktop tests are `#[ignore]`d; each says how to run it. Live screen
+tests never open the screen picker by themselves: give them a portal grant made with
+a person present.
+
+## Licence
+
+MIT OR Apache-2.0, at your option. See [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)
+for adapted material and what bundles must ship.

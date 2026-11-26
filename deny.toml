@@ -1,0 +1,39 @@
+# cargo-deny: licences, advisories, duplicate crates and sources of every
+# dependency. Run `cargo deny check` (CI does).
+[graph]
+targets = ["x86_64-unknown-linux-gnu", "i686-unknown-linux-gnu"]
+all-features = false
+
+[licenses]
+# Permissive licences, plus MPL-2.0 (file-level copyleft: the sources stay
+# on crates.io, and THIRD_PARTY_NOTICES.txt carries the text).
+allow = [
+  "MIT", "MIT-0", "Apache-2.0", "Apache-2.0 WITH LLVM-exception", "BSD-2-Clause",
+  "BSD-3-Clause", "ISC", "Zlib", "0BSD", "Unlicense", "CC0-1.0", "BSL-1.0",
+  "Unicode-3.0", "MPL-2.0", "WTFPL",
+]
+confidence-threshold = 0.9
+
+# pellicle's own crates (publish = false) are MIT OR Apache-2.0.
+[licenses.private]
+ignore = true
+
+
+[advisories]
+yanked = "deny"
+# Vulnerabilities always fail. "Unmaintained" notices only for crates Clipfall
+# uses directly; transitive ones are for their users to replace.
+unmaintained = "workspace"
+ignore = [
+  # chrono (local times for clip names): replace with jiff or time.
+  { id = "RUSTSEC-2026-0543", reason = "no drop-in replacement yet; tracked" },
+]
+
+[bans]
+multiple-versions = "allow"
+wildcards = "deny"
+allow-wildcard-paths = true
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"

@@ -1,0 +1,2 @@
+# Last Clipfall master commit whose recorder changes are in pellicle.
+a22e32ee466b7f98ad8b267ee92860243f57c0b2

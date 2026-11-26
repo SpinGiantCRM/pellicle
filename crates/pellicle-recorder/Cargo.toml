@@ -1,0 +1,29 @@
+[package]
+name = "pellicle-recorder"
+description = "Recorder: screen, window and game capture, hardware encoding (NVENC, VA-API), replay ring and MKV output"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+tokio.workspace = true
+chrono.workspace = true
+libc.workspace = true
+pellicle-gamecap.workspace = true
+ashpd = { version = "0.14", default-features = false, features = ["tokio", "screencast"] }
+pipewire = "0.10"
+libloading = "0.9"
+wayland-client = "0.31"
+wayland-protocols = { version = "0.32", features = ["client", "staging", "unstable"] }
+ffmpeg-sys-next = { version = "9", default-features = false, features = ["avcodec", "avformat"] }
+
+[dev-dependencies]
+ash = "0.38"
+tempfile.workspace = true
+tracing-subscriber.workspace = true

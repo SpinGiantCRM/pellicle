@@ -1,0 +1,21 @@
+[package]
+name = "pellicle-vklayer"
+description = "Vulkan game-capture layer (loaded into games)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+
+[lib]
+name = "clipfall_vklayer"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+ash = { version = "0.38", default-features = false, features = ["std", "debug"] }
+libc.workspace = true
+pellicle-gamecap.workspace = true
+
+[dev-dependencies]
+ash = { version = "0.38", features = ["loaded"] }

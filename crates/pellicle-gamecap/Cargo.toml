@@ -1,0 +1,12 @@
+[package]
+name = "pellicle-gamecap"
+description = "Wire protocol, socket transport and capture policy shared by the game-capture layers and the recorder"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+
+[dependencies]
+libc.workspace = true
