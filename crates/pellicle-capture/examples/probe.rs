@@ -120,9 +120,13 @@ fn main() -> anyhow::Result<()> {
         ..Default::default()
     };
     let started = Instant::now();
-    let (probe, stats) = stream::run(remote, session.target(), config, Probe::default(), |_| {
-        !session.closed() && started.elapsed() < Duration::from_secs(seconds)
-    })?;
+    let (probe, stats) = stream::run(
+        remote,
+        session.target(),
+        config,
+        Probe::default(),
+        |_, _| !session.closed() && started.elapsed() < Duration::from_secs(seconds),
+    )?;
     let span = match (probe.first, probe.last) {
         (Some(a), Some(b)) if b > a => (b - a).as_secs_f64(),
         _ => 0.0,

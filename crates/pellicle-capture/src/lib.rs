@@ -24,7 +24,7 @@
 //!     ..Default::default()
 //! })?;
 //! let config = stream::Config { max_fps: 30, ..Default::default() };
-//! let (count, stats) = stream::run(remote, session.target(), config, Count(0), |s| {
+//! let (count, stats) = stream::run(remote, session.target(), config, Count(0), |_, s| {
 //!     !session.closed() && s.frames < 100
 //! })?;
 //! # Ok(()) }

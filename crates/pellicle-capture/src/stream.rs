@@ -121,6 +121,13 @@ pub struct Config {
     /// Ask for damage regions (up to 16 rectangles a frame).
     pub damage: bool,
     pub delivery: Delivery,
+    /// How many buffers the sink may keep past [`Sink::frame`] with
+    /// [`Frame::hold`] (0: none). Keep it small: the compositor's pool is
+    /// small (xdph: 4 by default) and a held buffer can't be refilled.
+    pub max_held: usize,
+    /// File descriptors that wake the loop when readable (e.g. an epoll fd
+    /// of the app's own sockets), so `keep_going` runs promptly.
+    pub wake: Vec<std::os::fd::RawFd>,
 }
 
 impl Default for Config {
@@ -139,6 +146,8 @@ impl Default for Config {
             wait_implicit: false,
             damage: false,
             delivery: Delivery::Newest,
+            max_held: 0,
+            wake: Vec::new(),
         }
     }
 }
@@ -230,6 +239,24 @@ pub struct Frame<'a> {
     /// Time spent waiting for the producer before handing over.
     pub sync_wait: Duration,
     pub arrived: Instant,
+    hold_id: HoldId,
+    hold_allowed: bool,
+    hold_flag: &'a std::cell::Cell<bool>,
+}
+
+impl Frame<'_> {
+    /// Keep this buffer after [`Sink::frame`] returns (e.g. to share it with
+    /// another process). It goes back to the compositor when
+    /// [`Sink::take_releases`] returns its id, or if the compositor takes it
+    /// back first ([`Sink::lost`]). `None` when the `max_held` limit is
+    /// reached: the buffer is requeued as usual.
+    pub fn hold(&self) -> Option<HoldId> {
+        if !self.hold_allowed {
+            return None;
+        }
+        self.hold_flag.set(true);
+        Some(self.hold_id)
+    }
 }
 
 /// Why frames before this point should be forgotten.
@@ -252,6 +279,12 @@ pub trait Sink {
     /// A frame. Returning an error stops the stream.
     fn frame(&mut self, frame: &Frame<'_>) -> Result<()>;
     fn invalidate(&mut self, _why: Invalidate) {}
+    /// Held buffers the sink is done with (polled after every wake-up).
+    fn take_releases(&mut self) -> Vec<HoldId> {
+        Vec::new()
+    }
+    /// The compositor took back a held buffer (renegotiation): stop using it.
+    fn lost(&mut self, _id: HoldId) {}
 }
 
 /// Counters for a stream's life.
@@ -267,13 +300,84 @@ pub struct Stats {
     pub streaming: bool,
 }
 
+/// A buffer the sink kept past [`Sink::frame`] with [`Frame::hold`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct HoldId(pub u64);
+
+/// A dequeued PipeWire buffer that is requeued only on purpose (pipewire-rs'
+/// own `Buffer` requeues when dropped, which rules out holding).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct RawBuf(std::ptr::NonNull<pw::sys::pw_buffer>);
+
+impl RawBuf {
+    fn dequeue(stream: &pw::stream::Stream) -> Option<Self> {
+        // SAFETY: the stream is live; a null result means none is queued.
+        std::ptr::NonNull::new(unsafe { stream.dequeue_raw_buffer() }).map(Self)
+    }
+
+    /// Give the buffer back to the producer. Each dequeued buffer is queued
+    /// exactly once (callers drop their `RawBuf` after this).
+    fn queue(self, stream: &pw::stream::Stream) {
+        // SAFETY: dequeued from this stream, not yet queued, and not removed
+        // (removed buffers are dropped from `held` in `remove_buffer`).
+        unsafe { stream.queue_raw_buffer(self.0.as_ptr()) };
+    }
+
+    fn spa(&self) -> *mut spa::sys::spa_buffer {
+        // SAFETY: a dequeued pw_buffer stays valid until queued or removed.
+        unsafe { self.0.as_ref().buffer }
+    }
+
+    fn datas(&mut self) -> &mut [spa::buffer::Data] {
+        let b = self.spa();
+        // SAFETY: spa::buffer::Data is a transparent wrapper of spa_data (as
+        // pipewire-rs' own Buffer::datas_mut relies on); the array has
+        // n_datas entries for as long as the buffer is dequeued.
+        unsafe {
+            if b.is_null() || (*b).n_datas == 0 || (*b).datas.is_null() {
+                &mut []
+            } else {
+                std::slice::from_raw_parts_mut(
+                    (*b).datas as *mut spa::buffer::Data,
+                    (*b).n_datas as usize,
+                )
+            }
+        }
+    }
+
+    fn meta<T: spa::buffer::meta::Metadata>(&self) -> Option<&T> {
+        let b = self.spa();
+        // SAFETY: as in pipewire-rs' Buffer::find_meta: SPA returns a pointer
+        // into the buffer's meta area (or null), valid while it is dequeued.
+        unsafe {
+            if b.is_null() || (*b).n_metas == 0 {
+                return None;
+            }
+            let p = if T::META_TYPE == spa::sys::SPA_META_VideoDamage {
+                spa::sys::spa_buffer_find_meta(b, T::META_TYPE) as *const T
+            } else {
+                spa::sys::spa_buffer_find_meta_data(b, T::META_TYPE, std::mem::size_of::<T>())
+                    as *const T
+            };
+            p.as_ref()
+        }
+    }
+}
+
+struct Held {
+    buf: RawBuf,
+    lease: Option<Lease>,
+}
+
 struct State<S> {
     sink: S,
     config: Config,
     info: Option<FormatInfo>,
     stats: Stats,
     sequence: Option<u64>,
-    syncobjs: Option<Syncobjs>,
+    syncobjs: Option<std::rc::Rc<Syncobjs>>,
+    held: std::collections::BTreeMap<HoldId, Held>,
+    next_hold: u64,
     errors: Vec<String>,
     closing: bool,
 }
@@ -291,25 +395,47 @@ impl<S: Sink> State<S> {
 
     /// Give back a buffer the sink won't see: explicit-sync buffers must
     /// still have their release point signalled after their acquire point.
-    fn discard(&mut self, buffer: &mut pw::buffer::Buffer<'_>) {
-        let Some(objs) = &self.syncobjs else { return };
-        let Some(meta) = buffer.find_meta::<sync::Meta>().copied() else {
-            return;
-        };
-        if meta.acquire == 0 && meta.release == 0 {
-            return;
+    fn discard(&mut self, mut buf: RawBuf, stream: &pw::stream::Stream) {
+        if let (Some(objs), Some(meta)) = (&self.syncobjs, buf.meta::<sync::Meta>().copied())
+            && !(meta.acquire == 0 && meta.release == 0)
+        {
+            let result =
+                Lease::acquire(meta, &descriptors(&mut buf), objs).and_then(Lease::release);
+            if let Err(e) = result {
+                self.fail(format!("discarding an explicit-sync buffer: {e:#}"));
+            }
         }
-        let descriptors = descriptors(buffer);
-        let result = Lease::acquire(meta, &descriptors, objs).and_then(Lease::release);
-        if let Err(e) = result {
-            self.fail(format!("discarding an explicit-sync buffer: {e:#}"));
+        buf.queue(stream);
+    }
+
+    /// Requeue held buffers the sink has finished with.
+    fn release_held(&mut self, stream: &pw::stream::Stream) {
+        for id in self.sink.take_releases() {
+            if let Some(h) = self.held.remove(&id) {
+                if let Some(l) = h.lease
+                    && let Err(e) = l.release()
+                {
+                    self.fail(format!("{e:#}"));
+                }
+                h.buf.queue(stream);
+            }
         }
     }
 
-    fn deliver(&mut self, buffer: &mut pw::buffer::Buffer<'_>) -> Result<()> {
+    fn release_all(&mut self, stream: &pw::stream::Stream) {
+        for (_, h) in std::mem::take(&mut self.held) {
+            drop(h.lease);
+            h.buf.queue(stream);
+        }
+    }
+
+    fn deliver(&mut self, mut buf: RawBuf, stream: &pw::stream::Stream) -> Result<()> {
         let arrived = Instant::now();
-        let info = self.info.clone().context("No negotiated video format")?;
-        let header = buffer.find_meta::<spa::buffer::meta::MetaHeader>().cloned();
+        let Some(info) = self.info.clone() else {
+            buf.queue(stream);
+            bail!("No negotiated video format");
+        };
+        let header = buf.meta::<spa::buffer::meta::MetaHeader>().cloned();
         if let Some(h) = &header {
             if let Some(previous) = self.sequence
                 && h.seq() > previous
@@ -318,8 +444,8 @@ impl<S: Sink> State<S> {
             }
             self.sequence = Some(h.seq());
         }
-        let crop = buffer
-            .find_meta::<spa::buffer::meta::MetaVideoCrop>()
+        let crop = buf
+            .meta::<spa::buffer::meta::MetaVideoCrop>()
             .map(|c| c.meta_region())
             .filter(|r| r.is_valid())
             .map(|r| Rect {
@@ -331,37 +457,48 @@ impl<S: Sink> State<S> {
             .filter(|r| {
                 !(r.x == 0 && r.y == 0 && r.width == info.width && r.height == info.height)
             });
-        let damage = self.config.damage.then(|| damage(buffer)).flatten();
-        let descriptors = descriptors(buffer);
+        let damage = if self.config.damage {
+            damage(&buf)
+        } else {
+            None
+        };
+        let descriptors = descriptors(&mut buf);
 
-        // Explicit sync: wait for the acquire point; the lease signals the
-        // release point when dropped, after the sink has returned.
-        let timeline = buffer.find_meta::<sync::Meta>().copied();
+        // Explicit sync: wait for the acquire point; the release point is
+        // signalled once the sink is done with the buffer.
         let mut lease = None;
         let mut sync_kind = SyncKind::None;
         let mut sync_wait = Duration::ZERO;
-        if let (Some(objs), Some(meta)) = (&self.syncobjs, timeline) {
-            let l = Lease::acquire(meta, &descriptors, objs)?;
-            sync_wait = l.wait;
-            sync_kind = SyncKind::Explicit;
-            lease = Some(l);
+        if let (Some(objs), Some(meta)) = (&self.syncobjs, buf.meta::<sync::Meta>().copied()) {
+            match Lease::acquire(meta, &descriptors, objs) {
+                Ok(l) => {
+                    sync_wait = l.wait;
+                    sync_kind = SyncKind::Explicit;
+                    lease = Some(l);
+                }
+                Err(e) => {
+                    buf.queue(stream);
+                    return Err(e);
+                }
+            }
         }
 
-        let datas = buffer.datas_mut();
-        let first = datas.first().context("Buffer without data")?;
+        let datas = buf.datas();
         let mut planes = Vec::new();
         let mut shm = None;
         let mut shm_layout = None;
         let mut id = None;
+        let mut problem = None;
         if info.modifier.is_some() {
             let image_blocks = if lease.is_some() { 1 } else { datas.len() };
             for d in datas.iter().take(image_blocks) {
                 if d.type_() != spa::buffer::DataType::DmaBuf || d.fd() < 0 {
-                    bail!("Expected DMA-BUF image data");
+                    problem = Some("Expected DMA-BUF image data");
+                    break;
                 }
                 // SAFETY: the fd belongs to the dequeued buffer, which stays
-                // dequeued (and the fd open) until after the sink returns;
-                // `Frame` cannot outlive this call.
+                // dequeued (and the fd open) until the sink returns or, when
+                // held, until it releases the hold.
                 let fd = unsafe { BorrowedFd::borrow_raw(d.fd()) };
                 planes.push(Plane {
                     fd,
@@ -376,23 +513,34 @@ impl<S: Sink> State<S> {
                     ino: st.st_ino,
                 });
                 if lease.is_none() && self.config.wait_implicit {
-                    sync_wait = sync::wait_implicit(p.fd, Duration::from_secs(2))?;
-                    sync_kind = SyncKind::Implicit;
+                    match sync::wait_implicit(p.fd, Duration::from_secs(2)) {
+                        Ok(w) => {
+                            sync_wait = w;
+                            sync_kind = SyncKind::Implicit;
+                        }
+                        Err(_) => problem = Some("DMA-BUF producer fence not ready"),
+                    }
                 }
             }
-        } else {
-            let _ = first;
-            let d = &mut datas[0];
-            if !matches!(
+        } else if let Some(d) = datas.first_mut() {
+            if matches!(
                 d.type_(),
                 spa::buffer::DataType::MemPtr | spa::buffer::DataType::MemFd
             ) {
-                bail!("Shared-memory format but the buffer is not mappable memory");
+                shm_layout = Some((d.chunk().offset(), d.chunk().stride(), d.chunk().size()));
+                shm = d.data().map(|s| &*s);
+            } else {
+                problem = Some("Shared-memory format but the buffer is not mappable memory");
             }
-            shm_layout = Some((d.chunk().offset(), d.chunk().stride(), d.chunk().size()));
-            shm = d.data().map(|s| &*s);
+        }
+        if let Some(p) = problem {
+            drop(lease);
+            buf.queue(stream);
+            bail!("{p}");
         }
 
+        let hold_id = HoldId(self.next_hold);
+        let hold_flag = std::cell::Cell::new(false);
         let frame = Frame {
             info: &info,
             planes,
@@ -406,27 +554,35 @@ impl<S: Sink> State<S> {
             sync: sync_kind,
             sync_wait,
             arrived,
+            hold_id,
+            hold_allowed: self.held.len() < self.config.max_held,
+            hold_flag: &hold_flag,
         };
         let result = self.sink.frame(&frame);
         drop(frame);
-        if let Some(l) = lease {
-            l.release()?;
-        }
         self.stats.frames += 1;
+        if hold_flag.get() {
+            self.next_hold += 1;
+            self.held.insert(hold_id, Held { buf, lease });
+        } else {
+            if let Some(l) = lease {
+                l.release()?;
+            }
+            buf.queue(stream);
+        }
         result
     }
 }
 
-fn descriptors(buffer: &mut pw::buffer::Buffer<'_>) -> Vec<(u32, i32)> {
-    buffer
-        .datas_mut()
+fn descriptors(buf: &mut RawBuf) -> Vec<(u32, i32)> {
+    buf.datas()
         .iter()
         .map(|d| (d.type_().as_raw(), d.fd()))
         .collect()
 }
 
-fn damage(buffer: &pw::buffer::Buffer<'_>) -> Option<Vec<Rect>> {
-    let meta = buffer.find_meta::<spa::buffer::meta::MetaVideoDamage>()?;
+fn damage(buf: &RawBuf) -> Option<Vec<Rect>> {
+    let meta = buf.meta::<spa::buffer::meta::MetaVideoDamage>()?;
     let raw = meta.as_raw();
     let region = std::mem::size_of::<spa::sys::spa_meta_region>();
     let valid = !raw.data.is_null()
@@ -446,17 +602,16 @@ fn damage(buffer: &pw::buffer::Buffer<'_>) -> Option<Vec<Rect>> {
     })
 }
 
-fn bad(buffer: &mut pw::buffer::Buffer<'_>) -> bool {
-    let bad_header = buffer
-        .find_meta::<spa::buffer::meta::MetaHeader>()
+fn bad(buf: &mut RawBuf) -> bool {
+    let bad_header = buf
+        .meta::<spa::buffer::meta::MetaHeader>()
         .is_some_and(|h| {
             h.flags().intersects(
                 spa::buffer::meta::MetaHeaderFlags::CORRUPTED
                     | spa::buffer::meta::MetaHeaderFlags::GAP,
             )
         });
-    let datas = buffer.datas_mut();
-    let bad_chunk = datas.first().is_none_or(|d| {
+    let bad_chunk = buf.datas().first().is_none_or(|d| {
         d.as_raw().chunk.is_null()
             || d.chunk()
                 .flags()
@@ -467,9 +622,8 @@ fn bad(buffer: &mut pw::buffer::Buffer<'_>) -> bool {
     bad_header || bad_chunk
 }
 
-fn discont(buffer: &pw::buffer::Buffer<'_>) -> bool {
-    buffer
-        .find_meta::<spa::buffer::meta::MetaHeader>()
+fn discont(buf: &RawBuf) -> bool {
+    buf.meta::<spa::buffer::meta::MetaHeader>()
         .is_some_and(|h| {
             h.flags()
                 .contains(spa::buffer::meta::MetaHeaderFlags::DISCONT)
@@ -655,9 +809,19 @@ fn modifier_prop(param: &Pod) -> Option<(bool, Vec<u64>)> {
     Some((dont_fixate && mods.len() > 1, mods))
 }
 
+/// Wraps a raw fd for the loop's IO sources.
+struct WakeFd(std::os::fd::RawFd);
+
+impl std::os::fd::AsRawFd for WakeFd {
+    fn as_raw_fd(&self) -> std::os::fd::RawFd {
+        self.0
+    }
+}
+
 /// Run a stream until `keep_going` returns false, the sink fails, or the
-/// stream ends. `keep_going` is called after every loop wake-up (at least
-/// every 100 ms); check the portal session's `closed()` there.
+/// stream ends. `keep_going` gets the sink and the counters after every loop
+/// wake-up (at least every 100 ms, sooner with `Config::wake`); check the
+/// portal session's `closed()` there.
 ///
 /// Returns the sink and the stream's counters.
 pub fn run<S: Sink + 'static>(
@@ -665,7 +829,7 @@ pub fn run<S: Sink + 'static>(
     target: Target,
     config: Config,
     sink: S,
-    mut keep_going: impl FnMut(&Stats) -> bool,
+    mut keep_going: impl FnMut(&mut S, &Stats) -> bool,
 ) -> Result<(S, Stats)> {
     if config.dmabuf.iter().all(|(_, m)| m.is_empty()) && config.shm.is_empty() {
         bail!("Nothing to offer: no DMA-BUF modifiers and no shared-memory formats");
@@ -674,9 +838,9 @@ pub fn run<S: Sink + 'static>(
     INIT.call_once(pw::init);
 
     let syncobjs = match &config.explicit_sync {
-        Some(node) => {
-            Some(Syncobjs::open(node).context("opening the render node for explicit sync")?)
-        }
+        Some(node) => Some(Rc::new(
+            Syncobjs::open(node).context("opening the render node for explicit sync")?,
+        )),
         None => None,
     };
     let mainloop = pw::main_loop::MainLoopRc::new(None)?;
@@ -704,6 +868,15 @@ pub fn run<S: Sink + 'static>(
         .chain(config.shm.iter().map(|f| format_pod(*f, &[], false, fps)))
         .collect();
     let delivery = config.delivery;
+    let wake: Vec<_> = config
+        .wake
+        .iter()
+        .map(|fd| {
+            mainloop
+                .loop_()
+                .add_io(WakeFd(*fd), spa::support::system::IoFlags::IN, |_| {})
+        })
+        .collect();
 
     let shared = Rc::new(RefCell::new(State {
         sink,
@@ -712,6 +885,8 @@ pub fn run<S: Sink + 'static>(
         stats: Stats::default(),
         sequence: None,
         syncobjs,
+        held: Default::default(),
+        next_hold: 0,
         errors: Vec::new(),
         closing: false,
     }));
@@ -747,6 +922,21 @@ pub fn run<S: Sink + 'static>(
                     s.fail("Screen sharing ended")
                 }
                 _ => {}
+            }
+        })
+        .remove_buffer(|_, state, raw| {
+            // PipeWire is freeing this buffer (renegotiation, disconnect): a
+            // held one must never be queued again.
+            let mut s = state.borrow_mut();
+            let gone: Vec<_> = s
+                .held
+                .iter()
+                .filter(|(_, h)| h.buf.0.as_ptr() == raw)
+                .map(|(id, _)| *id)
+                .collect();
+            for id in gone {
+                s.held.remove(&id);
+                s.sink.lost(id);
             }
         })
         .param_changed(move |stream, state, id, param| {
@@ -829,22 +1019,28 @@ pub fn run<S: Sink + 'static>(
         })
         .process(move |stream, state| {
             let mut s = state.borrow_mut();
-            let next = || stream.dequeue_buffer();
+            s.release_held(stream);
             match delivery {
                 Delivery::Newest => {
-                    let Some(mut newest) = next() else { return };
+                    let Some(mut newest) = RawBuf::dequeue(stream) else {
+                        return;
+                    };
                     for _ in 0..MAX_DRAIN {
-                        let Some(later) = next() else { break };
-                        s.discard(&mut newest);
+                        let Some(later) = RawBuf::dequeue(stream) else {
+                            break;
+                        };
+                        s.discard(newest, stream);
                         newest = later;
                         s.stats.drained += 1;
                     }
-                    handle(&mut s, &mut newest);
+                    handle(&mut s, newest, stream);
                 }
                 Delivery::Every => {
                     for _ in 0..=MAX_DRAIN {
-                        let Some(mut b) = next() else { break };
-                        handle(&mut s, &mut b);
+                        let Some(b) = RawBuf::dequeue(stream) else {
+                            break;
+                        };
+                        handle(&mut s, b, stream);
                         if !s.errors.is_empty() {
                             break;
                         }
@@ -871,14 +1067,25 @@ pub fn run<S: Sink + 'static>(
 
     loop {
         mainloop.loop_().iterate(pw::loop_::Timeout::Finite(tick));
-        let s = shared.borrow();
-        if !s.errors.is_empty() || !keep_going(&s.stats) {
+        let mut guard = shared.borrow_mut();
+        let s = &mut *guard;
+        if !s.errors.is_empty() {
+            break;
+        }
+        let go = keep_going(&mut s.sink, &s.stats);
+        s.release_held(&stream);
+        if !go {
             break;
         }
     }
-    shared.borrow_mut().closing = true;
+    {
+        let mut s = shared.borrow_mut();
+        s.closing = true;
+        s.release_all(&stream);
+    }
     let _ = stream.disconnect();
     drop(listener);
+    drop(wake);
     drop(stream);
     let errors = std::mem::take(&mut shared.borrow_mut().errors);
     let state = Rc::try_unwrap(shared)
@@ -890,17 +1097,17 @@ pub fn run<S: Sink + 'static>(
     Ok((state.sink, state.stats))
 }
 
-fn handle<S: Sink>(s: &mut State<S>, buffer: &mut pw::buffer::Buffer<'_>) {
-    if bad(buffer) {
+fn handle<S: Sink>(s: &mut State<S>, mut buf: RawBuf, stream: &pw::stream::Stream) {
+    if bad(&mut buf) {
         s.stats.corrupt += 1;
-        s.discard(buffer);
+        s.discard(buf, stream);
         s.invalidate(Invalidate::Corrupt);
         return;
     }
-    if discont(buffer) {
+    if discont(&buf) {
         s.invalidate(Invalidate::Discont);
     }
-    if let Err(e) = s.deliver(buffer) {
+    if let Err(e) = s.deliver(buf, stream) {
         s.fail(format!("{e:#}"));
     }
 }
@@ -974,6 +1181,6 @@ mod tests {
             node: 1,
             serial: None,
         };
-        assert!(run(a.into(), target, config, Null, |_| false).is_err());
+        assert!(run(a.into(), target, config, Null, |_, _| false).is_err());
     }
 }

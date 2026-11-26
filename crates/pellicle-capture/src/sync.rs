@@ -249,8 +249,8 @@ fn monotonic_ns() -> Result<i64> {
 
 /// A buffer whose acquire point has been reached; signals the release point
 /// when dropped (or explicitly).
-pub(crate) struct Lease<'a> {
-    objs: &'a Syncobjs,
+pub(crate) struct Lease {
+    objs: std::rc::Rc<Syncobjs>,
     acquire: u32,
     release: u32,
     point: u64,
@@ -258,10 +258,14 @@ pub(crate) struct Lease<'a> {
     released: bool,
 }
 
-impl<'a> Lease<'a> {
+impl Lease {
     /// `descriptors`: (data type, fd) of every buffer data block; the image is
     /// block 0, the acquire and release syncobjs blocks 1 and 2.
-    pub fn acquire(meta: Meta, descriptors: &[(u32, i32)], objs: &'a Syncobjs) -> Result<Self> {
+    pub fn acquire(
+        meta: Meta,
+        descriptors: &[(u32, i32)],
+        objs: &std::rc::Rc<Syncobjs>,
+    ) -> Result<Self> {
         validate(meta)?;
         validate_descriptors(descriptors)?;
         let acquire = objs.import(descriptors[1].1)?;
@@ -273,7 +277,7 @@ impl<'a> Lease<'a> {
             }
         };
         let mut lease = Self {
-            objs,
+            objs: objs.clone(),
             acquire,
             release,
             point: meta.release,
@@ -293,7 +297,7 @@ impl<'a> Lease<'a> {
     }
 }
 
-impl Drop for Lease<'_> {
+impl Drop for Lease {
     fn drop(&mut self) {
         // Never leave the producer waiting forever: by the time a lease is
         // dropped the consumer has returned, which is its promise that no GPU
