@@ -4,7 +4,7 @@
 //! The player picks the tracks (`capture.audio_sources`): game/apps (every
 //! app's audio except voice chat), voice chat (only voice-chat apps), the
 //! microphone, or everything you hear (the default output's monitor). For the
-//! app tracks Clipfall links each matching app's output ports straight into
+//! app tracks the recorder links each matching app's output ports straight into
 //! its own capture stream (an input node, which PipeWire mixes), so no virtual
 //! device appears in the user's sound settings and nothing about their default
 //! output changes.
@@ -38,7 +38,7 @@ pub enum Source {
 }
 
 impl Source {
-    /// Fed by links Clipfall makes to matching apps (not a device).
+    /// Fed by links the recorder makes to matching apps (not a device).
     fn linked(self) -> bool {
         matches!(self, Source::Game | Source::Voice | Source::Apps)
     }
@@ -317,15 +317,20 @@ pub struct AudioThread {
 }
 
 impl AudioThread {
-    pub fn spawn(tracks: Vec<TrackSpec>, start: Instant, shared: Arc<Shared>) -> Option<Self> {
+    pub fn spawn(
+        tracks: Vec<TrackSpec>,
+        app: crate::config::AppIdentity,
+        start: Instant,
+        shared: Arc<Shared>,
+    ) -> Option<Self> {
         if tracks.is_empty() {
             return None;
         }
         let (stop, stop_rx) = pw::channel::channel::<()>();
         let join = std::thread::Builder::new()
-            .name("clipfall-audio".into())
+            .name("pellicle-audio".into())
             .spawn(move || {
-                if let Err(e) = run(&tracks, start, shared, stop_rx) {
+                if let Err(e) = run(&tracks, &app, start, shared, stop_rx) {
                     tracing::warn!("native recorder: audio unavailable: {e:#}");
                 }
             })
@@ -349,13 +354,14 @@ impl Drop for AudioThread {
 
 fn run(
     tracks: &[TrackSpec],
+    app: &crate::config::AppIdentity,
     start: Instant,
     shared: Arc<Shared>,
     stop: pw::channel::Receiver<()>,
 ) -> Result<()> {
     let mainloop = pw::main_loop::MainLoopRc::new(None)?;
     let context = pw::context::ContextRc::new(&mainloop, None)?;
-    let audio = Rc::new(Audio::start(&context, tracks, start, shared)?);
+    let audio = Rc::new(Audio::start(&context, tracks, app, start, shared)?);
     let tick = audio.clone();
     let timer = mainloop.loop_().add_timer(move |_| tick.tick());
     timer.update_timer(
@@ -459,6 +465,7 @@ impl Audio {
     pub fn start(
         context: &pw::context::ContextRc,
         specs: &[TrackSpec],
+        app: &crate::config::AppIdentity,
         start: Instant,
         shared: Arc<Shared>,
     ) -> Result<Self> {
@@ -483,12 +490,12 @@ impl Audio {
                 *pw::keys::MEDIA_TYPE => "Audio",
                 *pw::keys::MEDIA_CATEGORY => "Capture",
                 *pw::keys::MEDIA_ROLE => "Production",
-                *pw::keys::NODE_NAME => format!("clipfall-{}", spec.title.to_ascii_lowercase().replace(' ', "-")),
-                "node.description" => format!("Clipfall ({})", spec.title),
+                *pw::keys::NODE_NAME => format!("{}-{}", app.id, spec.title.to_ascii_lowercase().replace(' ', "-")),
+                "node.description" => format!("{} ({})", app.name, spec.title),
                 // Each track its own name, and no remembered target or volume:
                 // WirePlumber keys saved settings by media.name, so with one
                 // shared name the desktop track was restored onto the mic.
-                *pw::keys::MEDIA_NAME => format!("Clipfall {}", spec.title),
+                *pw::keys::MEDIA_NAME => format!("{} {}", app.name, spec.title),
                 "state.restore-target" => "false",
                 "state.restore-props" => "false",
             };
@@ -505,7 +512,7 @@ impl Audio {
                 }
                 Source::Mic => flags |= pw::stream::StreamFlags::AUTOCONNECT,
             }
-            let name = format!("Clipfall {}", spec.title);
+            let name = format!("{} {}", app.name, spec.title);
             let stream = pw::stream::StreamRc::new(core.clone(), &name, props)?;
             let sh = shared.clone();
             let enc_p = enc.clone();
@@ -589,6 +596,7 @@ impl Audio {
             let reg = core.get_registry_rc()?;
             let (g1, g2) = (graph.clone(), graph.clone());
             let me = std::process::id().to_string();
+            let ignore = app.ignore_audio_apps.clone();
             let weak = reg.downgrade();
             let (b1, b2) = (bound.clone(), bound.clone());
             let listener = reg
@@ -600,8 +608,10 @@ impl Audio {
                         pw::types::ObjectType::Node => {
                             let class = props.get("media.class").unwrap_or("");
                             let ours = props.get("application.process.id") == Some(me.as_str())
-                                // Clipfall's own player (watching a clip while recording).
-                                || props.get("application.name") == Some("clipfall-desktop");
+                                // The app's other processes (its player, say).
+                                || props
+                                    .get("application.name")
+                                    .is_some_and(|n| ignore.iter().any(|i| i == n));
                             if class == "Stream/Output/Audio" && !ours {
                                 g.apps.insert(
                                     o.id,
@@ -899,13 +909,13 @@ mod tests {
         assert!(!bound.borrow().is_empty(), "no app is playing sound");
     }
 
-    /// Needs PipeWire with the game (pid in CLIPFALL_TEST_GAME_PID) playing
+    /// Needs PipeWire with the game (pid in PELLICLE_TEST_GAME_PID) playing
     /// sound: runs the Game and Voice tracks for two seconds and prints what
     /// the graph saw and linked. Capture only: nothing plays.
     #[test]
     #[ignore]
     fn game_track_links_live() {
-        let pid: u32 = std::env::var("CLIPFALL_TEST_GAME_PID")
+        let pid: u32 = std::env::var("PELLICLE_TEST_GAME_PID")
             .unwrap()
             .parse()
             .unwrap();
@@ -925,7 +935,16 @@ mod tests {
                 apps: vec![],
             })
             .collect::<Vec<_>>();
-        let audio = Rc::new(Audio::start(&ctx, &specs, Instant::now(), shared).unwrap());
+        let audio = Rc::new(
+            Audio::start(
+                &ctx,
+                &specs,
+                &crate::config::AppIdentity::test(),
+                Instant::now(),
+                shared,
+            )
+            .unwrap(),
+        );
         let (a1, a2) = (audio.clone(), audio.clone());
         let t1 = ml.loop_().add_timer(move |_| a1.tick());
         t1.update_timer(

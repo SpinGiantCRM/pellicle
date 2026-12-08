@@ -611,7 +611,7 @@ impl State {
         let stride = w * 4;
         let len = (stride * h) as usize;
         for _ in 0..3 {
-            let fd = unsafe { libc::memfd_create(c"clipfall-window".as_ptr(), libc::MFD_CLOEXEC) };
+            let fd = unsafe { libc::memfd_create(c"pellicle-window".as_ptr(), libc::MFD_CLOEXEC) };
             if fd < 0 {
                 bail!("memfd_create");
             }

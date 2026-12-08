@@ -155,7 +155,10 @@ fn key_due(last: Option<i64>, at: i64, aligned: bool, gop: i64) -> bool {
 #[derive(Clone)]
 pub struct Settings {
     pub codec: String,
-    pub quality: String,
+    /// Encoder profile (see [`crate::config::PROFILES`]).
+    pub profile: String,
+    /// Names the recorder's PipeWire nodes go by.
+    pub app: crate::config::AppIdentity,
     pub fps: u32,
     /// Audio tracks, in order (see `RecorderConfig::audio_sources`).
     pub audio_sources: Vec<crate::config::AudioSource>,
@@ -850,7 +853,7 @@ fn open_backends(settings: &Settings) -> Result<Vec<Box<dyn Backend>>> {
         match backend::open_tuned(
             &c,
             &settings.codec,
-            &settings.quality,
+            &settings.profile,
             settings.tuning.as_deref(),
             settings.fps,
         ) {
@@ -931,6 +934,7 @@ fn run_window_inner(
     let mainloop = pw::main_loop::MainLoopRc::new(None)?;
     let start = settings.clock.unwrap_or_else(Instant::now);
     let audio_tracks = crate::audio::tracks(&settings.audio_sources, settings.game_mode);
+    let settings_app = settings.app.clone();
     let target = settings.window.clone();
     let pipe = Rc::new(RefCell::new(Pipeline::new(
         settings,
@@ -975,7 +979,8 @@ fn run_window_inner(
     finder.update_timer(Some(Duration::from_secs(1)), Some(Duration::from_secs(1)));
     let ml_quit = mainloop.clone();
     let _stop = stop.attach(mainloop.loop_(), move |_| ml_quit.quit());
-    let audio = crate::audio::AudioThread::spawn(audio_tracks, start, shared.clone());
+    let audio =
+        crate::audio::AudioThread::spawn(audio_tracks, settings_app.clone(), start, shared.clone());
     let fps = pipe.borrow().settings.fps;
     let fill = fill_timer(&mainloop, vec![pipe.clone()], fps);
     // Pictures are asked for at the recording's frame rate, not as fast as
@@ -997,7 +1002,7 @@ fn run_window_inner(
     Ok(())
 }
 
-/// Game mode: frames only from Clipfall's Vulkan layer, no screen capture.
+/// Game mode: frames only from the Vulkan layer and GL shim, no screen capture.
 pub fn run_game(settings: Settings, shared: Arc<Shared>, stop: pw::channel::Receiver<()>) {
     if let Err(e) = run_game_inner(settings, shared.clone(), stop) {
         fail(&shared, format!("{e:#}"));
@@ -1014,6 +1019,7 @@ fn run_game_inner(
     let start = settings.clock.unwrap_or_else(Instant::now);
     let game_cfg = shared.game_cfg.clone();
     let audio_tracks = crate::audio::tracks(&settings.audio_sources, settings.game_mode);
+    let settings_app = settings.app.clone();
     let pipe = Rc::new(RefCell::new(Pipeline::new(
         settings,
         shared.clone(),
@@ -1048,7 +1054,8 @@ fn run_game_inner(
     })?;
     let ml_quit = mainloop.clone();
     let _stop = stop.attach(mainloop.loop_(), move |_| ml_quit.quit());
-    let audio = crate::audio::AudioThread::spawn(audio_tracks, start, shared.clone());
+    let audio =
+        crate::audio::AudioThread::spawn(audio_tracks, settings_app.clone(), start, shared.clone());
     let fps = pipe.borrow().settings.fps;
     let fill = fill_timer(&mainloop, vec![pipe.clone()], fps);
     mainloop.run();
@@ -1072,6 +1079,7 @@ fn run_inner(
     let core = context.connect_fd(fd, None)?;
     let start = settings.clock.unwrap_or_else(Instant::now);
     let audio_tracks = crate::audio::tracks(&settings.audio_sources, settings.game_mode);
+    let settings_app = settings.app.clone();
 
     let ml_quit = mainloop.clone();
     // A stop on request quits the loop; the streams are closed afterwards
@@ -1107,7 +1115,8 @@ fn run_inner(
     // A still screen or an idle monitor sends no frames: keep every track going.
     let idle_timer = fill_timer(&mainloop, pipes.clone(), settings.fps);
 
-    let audio = crate::audio::AudioThread::spawn(audio_tracks, start, shared.clone());
+    let audio =
+        crate::audio::AudioThread::spawn(audio_tracks, settings_app.clone(), start, shared.clone());
 
     mainloop.run();
     drop(idle_timer);
@@ -1246,7 +1255,7 @@ fn screen_stream<'c>(
     shared: Arc<Shared>,
 ) -> Result<pellicle_capture::stream::Attached<'c, ScreenSink>> {
     use pellicle_capture::stream::{Config, Delivery, PixelFormat, Target};
-    let (ar, xr, fps) = {
+    let (ar, xr, fps, name) = {
         let p = pipe.borrow();
         let mods_for = |fourcc| {
             let lists: Vec<Vec<u64>> = p.backends.iter().map(|b| b.modifiers(fourcc)).collect();
@@ -1256,10 +1265,11 @@ fn screen_stream<'c>(
             mods_for(egl::DRM_FORMAT_ARGB8888),
             mods_for(egl::DRM_FORMAT_XRGB8888),
             p.settings.fps,
+            format!("{}-recorder", p.settings.app.id),
         )
     };
     let config = Config {
-        name: "clipfall-recorder".into(),
+        name,
         max_fps: fps,
         dmabuf: vec![(PixelFormat::Bgra, ar), (PixelFormat::Bgrx, xr)],
         // Shared memory last: only when no DMA-BUF layout is shared with the
@@ -1349,7 +1359,8 @@ pub(crate) mod tests {
         let shared = Arc::new(Shared::new(60));
         let settings = Settings {
             codec: "hevc".into(),
-            quality: "ultra".into(),
+            profile: "quality".into(),
+            app: crate::config::AppIdentity::test(),
             fps: 30,
             audio_sources: vec![],
             game_mode: true,
@@ -1365,7 +1376,7 @@ pub(crate) mod tests {
             tuning: None,
             gop_us: KEYFRAME_US,
         };
-        let be = backend::open(choice, "hevc", "ultra", 30).unwrap();
+        let be = backend::open(choice, "hevc", "quality", 30).unwrap();
         let game_cfg = Arc::new(Mutex::new(game::ServerConfig::default()));
         let mut p = Pipeline::new(
             settings,
@@ -1641,9 +1652,10 @@ pub(crate) mod tests {
         let choice = crate::vkprobe::backend_for(node).expect("encoder for the GPU");
         let shared = Arc::new(Shared::new(60));
         let settings = Settings {
-            codec: std::env::var("CLIPFALL_TEST_CODEC").unwrap_or_else(|_| "hevc".into()),
-            quality: "ultra".into(),
-            fps: std::env::var("CLIPFALL_TEST_FPS")
+            codec: std::env::var("PELLICLE_TEST_CODEC").unwrap_or_else(|_| "hevc".into()),
+            profile: "quality".into(),
+            app: crate::config::AppIdentity::test(),
+            fps: std::env::var("PELLICLE_TEST_FPS")
                 .ok()
                 .and_then(|v| v.parse().ok())
                 .unwrap_or(30),
@@ -1661,7 +1673,7 @@ pub(crate) mod tests {
             tuning: None,
             gop_us: KEYFRAME_US,
         };
-        let be = backend::open(&choice, &settings.codec, "ultra", settings.fps).unwrap();
+        let be = backend::open(&choice, &settings.codec, "quality", settings.fps).unwrap();
         let game_cfg = Arc::new(Mutex::new(game::ServerConfig::default()));
         let mut p = Pipeline::new(
             settings,
@@ -1673,8 +1685,8 @@ pub(crate) mod tests {
         p.fourcc = egl::DRM_FORMAT_XRGB8888;
         p.settle(None);
         let dir = tempfile::tempdir().unwrap();
-        // CLIPFALL_TEST_SESSION=1 also records the whole run as a full session.
-        let session = std::env::var_os("CLIPFALL_TEST_SESSION").map(|_| {
+        // PELLICLE_TEST_SESSION=1 also records the whole run as a full session.
+        let session = std::env::var_os("PELLICLE_TEST_SESSION").map(|_| {
             let (tap_tx, tap_rx) = std::sync::mpsc::sync_channel(crate::ring::TAP_BACKLOG);
             let (ev_tx, ev_rx) = tokio::sync::mpsc::unbounded_channel();
             shared.ring.lock().unwrap().set_tap(Some(tap_tx));
@@ -1704,9 +1716,9 @@ pub(crate) mod tests {
         cmd.args(["--backend", "headless", "--prefer-vk-device"])
             .arg(format!("{}:{}", id("vendor"), id("device")))
             .args(["-W", "1280", "-H", "720", "--", "env"])
-            .arg(format!("CLIPFALL_RUNTIME_DIR={}", runtime.display()))
+            .arg(format!("PELLICLE_RUNTIME_DIR={}", runtime.display()))
             // Keep the player's real choices out of the test.
-            .arg(format!("CLIPFALL_CONFIG_DIR={}", dir.path().display()));
+            .arg(format!("PELLICLE_CONFIG_DIR={}", dir.path().display()));
         game(dir.path(), &mut cmd);
         cmd.env_remove("DISPLAY")
             .env_remove("WAYLAND_DISPLAY")
@@ -1868,9 +1880,9 @@ pub(crate) mod tests {
     }
 
     /// Where the shim and test app were built: `target/debug`, or the
-    /// profile in `CLIPFALL_TEST_PROFILE` (`release` to test what installs ship).
+    /// profile in `PELLICLE_TEST_PROFILE` (`release` to test what installs ship).
     fn built(name: &str) -> std::path::PathBuf {
-        let profile = std::env::var("CLIPFALL_TEST_PROFILE").unwrap_or_else(|_| "debug".into());
+        let profile = std::env::var("PELLICLE_TEST_PROFILE").unwrap_or_else(|_| "debug".into());
         std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../target")
             .join(profile)
@@ -1878,10 +1890,10 @@ pub(crate) mod tests {
     }
 
     /// The render node the e2e game runs on: the first AMD GPU with
-    /// `CLIPFALL_TEST_E2E_DRIVER=radeon`, else the first NVIDIA GPU (by PCI
+    /// `PELLICLE_TEST_E2E_DRIVER=radeon`, else the first NVIDIA GPU (by PCI
     /// vendor in sysfs, so node numbering doesn't matter).
     fn e2e_node() -> (&'static str, bool) {
-        let radeon = std::env::var("CLIPFALL_TEST_E2E_DRIVER").is_ok_and(|v| v == "radeon");
+        let radeon = std::env::var("PELLICLE_TEST_E2E_DRIVER").is_ok_and(|v| v == "radeon");
         let want = if radeon { "0x1002" } else { "0x10de" };
         let mut nodes: Vec<String> = std::fs::read_dir("/sys/class/drm")
             .expect("/sys/class/drm")
@@ -1906,13 +1918,13 @@ pub(crate) mod tests {
     /// pipeline. Needs GPUs, gamescope, vkgears and the built layer:
     ///   cargo build -p pellicle-vklayer && \
     ///   cargo test -p pellicle-recorder vk_layer_e2e -- --ignored --nocapture
-    /// `CLIPFALL_TEST_E2E_DRIVER=radeon` runs vkgears on RADV instead of NVIDIA.
+    /// `PELLICLE_TEST_E2E_DRIVER=radeon` runs vkgears on RADV instead of NVIDIA.
     #[test]
     #[ignore]
     fn vk_layer_e2e() {
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-        let lib = root.join("target/debug/libclipfall_vklayer.so");
-        assert!(lib.exists(), "build clipfall-vklayer first");
+        let lib = root.join("target/debug/libpellicle_vklayer.so");
+        assert!(lib.exists(), "build pellicle-vklayer first");
         let (node, radeon) = e2e_node();
         let out = record_game(
             node,
@@ -1921,20 +1933,20 @@ pub(crate) mod tests {
             |dir, cmd| {
                 let layer_dir = dir.join("layer");
                 std::fs::create_dir_all(&layer_dir).unwrap();
-                std::fs::copy(&lib, layer_dir.join("libclipfall_vklayer.so")).unwrap();
+                std::fs::copy(&lib, layer_dir.join("libpellicle_vklayer.so")).unwrap();
                 std::fs::copy(
-                    root.join("crates/pellicle-vklayer/manifest/clipfall_capture_test.json"),
-                    layer_dir.join("clipfall_capture_test.json"),
+                    root.join("crates/pellicle-vklayer/manifest/pellicle_capture_test.json"),
+                    layer_dir.join("pellicle_capture_test.json"),
                 )
                 .unwrap();
                 cmd.arg(format!("VK_LAYER_PATH={}", layer_dir.display()))
-                    .arg("VK_INSTANCE_LAYERS=VK_LAYER_CLIPFALL_capture_test")
+                    .arg("VK_INSTANCE_LAYERS=VK_LAYER_PELLICLE_capture_test")
                     // vkgears isn't a Steam game: force capture, as a player would.
-                    .arg("CLIPFALL_CAPTURE=1")
+                    .arg("PELLICLE_CAPTURE=1")
                     // Keep an installed copy of the layer (implicit) out of the test.
-                    .arg("CLIPFALL_CAPTURE_DISABLE=1")
+                    .arg("PELLICLE_CAPTURE_DISABLE=1")
                     .arg(format!(
-                        "CLIPFALL_LAYER_LOG={}",
+                        "PELLICLE_LAYER_LOG={}",
                         dir.join("capture.log").display()
                     ));
                 if radeon {
@@ -1942,7 +1954,7 @@ pub(crate) mod tests {
                 }
                 cmd.arg("vkgears");
             },
-            "clipfall-layer-e2e.mkv",
+            "pellicle-layer-e2e.mkv",
         )
         .clip
         .expect("no game frames arrived");
@@ -1963,7 +1975,8 @@ pub(crate) mod tests {
         let shared = Arc::new(Shared::new(60));
         let settings = Settings {
             codec: "hevc".into(),
-            quality: "ultra".into(),
+            profile: "quality".into(),
+            app: crate::config::AppIdentity::test(),
             fps: 30,
             audio_sources: vec![],
             game_mode: false,
@@ -1977,7 +1990,7 @@ pub(crate) mod tests {
             gop_us: KEYFRAME_US,
         };
         let choice = backend::candidates("auto", None).unwrap().remove(0);
-        let be = backend::open(&choice, "hevc", "ultra", 30).unwrap();
+        let be = backend::open(&choice, "hevc", "quality", 30).unwrap();
         let mut p = Pipeline::new(
             settings,
             shared.clone(),
@@ -2060,7 +2073,8 @@ pub(crate) mod tests {
         *shared.video_titles.lock().unwrap() = vec!["A".into(), "B".into()];
         let settings = Settings {
             codec: "hevc".into(),
-            quality: "ultra".into(),
+            profile: "quality".into(),
+            app: crate::config::AppIdentity::test(),
             fps: 30,
             audio_sources: vec![],
             game_mode: false,
@@ -2079,7 +2093,7 @@ pub(crate) mod tests {
             .zip(sizes)
             .enumerate()
             .map(|(i, (c, size))| {
-                let be = backend::open(c, "hevc", "ultra", 30).unwrap();
+                let be = backend::open(c, "hevc", "quality", 30).unwrap();
                 let mut p = Pipeline::new(
                     settings.clone(),
                     shared.clone(),
@@ -2281,8 +2295,8 @@ pub(crate) mod tests {
         crate::PW_INIT.call_once(pipewire::init);
         let runtime = std::env::var("XDG_RUNTIME_DIR").expect("XDG_RUNTIME_DIR");
         let sizes = [(320u32, 180u32), (256u32, 144u32)];
-        let (_a, a) = test_node("clipfall-test-a", "smpte", sizes[0]);
-        let (_b, b) = test_node("clipfall-test-b", "ball", sizes[1]);
+        let (_a, a) = test_node("pellicle-test-a", "smpte", sizes[0]);
+        let (_b, b) = test_node("pellicle-test-b", "ball", sizes[1]);
         for nodes in [vec![a], vec![a, b]] {
             let n = nodes.len();
             let shared = Arc::new(Shared::new(60));
@@ -2291,11 +2305,12 @@ pub(crate) mod tests {
             }
             let settings = Settings {
                 codec: "hevc".into(),
-                quality: "ultra".into(),
+                profile: "quality".into(),
+                app: crate::config::AppIdentity::test(),
                 fps: 30,
                 audio_sources: vec![],
                 game_mode: false,
-                encoder: std::env::var("CLIPFALL_TEST_ENCODER").unwrap_or_else(|_| "auto".into()),
+                encoder: std::env::var("PELLICLE_TEST_ENCODER").unwrap_or_else(|_| "auto".into()),
                 device: None,
                 games: Default::default(),
                 window: Default::default(),
@@ -2364,7 +2379,7 @@ pub(crate) mod tests {
     }
 
     /// Window capture of a real window (read-only), e.g.
-    ///   CLIPFALL_TEST_WINDOW=Waydroid cargo test -p pellicle-recorder window_capture_live -- --ignored --nocapture
+    ///   PELLICLE_TEST_WINDOW=Waydroid cargo test -p pellicle-recorder window_capture_live -- --ignored --nocapture
     #[test]
     #[ignore]
     fn window_capture_live() {
@@ -2372,19 +2387,20 @@ pub(crate) mod tests {
             .with_test_writer()
             .with_max_level(tracing::Level::DEBUG)
             .try_init();
-        let app = std::env::var("CLIPFALL_TEST_WINDOW").expect("CLIPFALL_TEST_WINDOW=<app id>");
+        let app = std::env::var("PELLICLE_TEST_WINDOW").expect("PELLICLE_TEST_WINDOW=<app id>");
         assert!(
             crate::window::available(),
             "compositor lacks window capture"
         );
         let shared = Arc::new(Shared::new(60));
         let settings = Settings {
-            codec: std::env::var("CLIPFALL_TEST_CODEC").unwrap_or_else(|_| "hevc".into()),
-            quality: "ultra".into(),
+            codec: std::env::var("PELLICLE_TEST_CODEC").unwrap_or_else(|_| "hevc".into()),
+            profile: "quality".into(),
+            app: crate::config::AppIdentity::test(),
             fps: 60,
             audio_sources: vec![],
             game_mode: true,
-            encoder: std::env::var("CLIPFALL_TEST_ENCODER").unwrap_or_else(|_| "auto".into()),
+            encoder: std::env::var("PELLICLE_TEST_ENCODER").unwrap_or_else(|_| "auto".into()),
             device: None,
             games: Default::default(),
             window: crate::window::Target {
@@ -2407,9 +2423,9 @@ pub(crate) mod tests {
         )));
         let sink: Rc<RefCell<dyn crate::window::Sink>> = pipe.clone();
         let mut win = crate::window::WindowCapture::new(target, sink).unwrap();
-        // CLIPFALL_TEST_UNPACED=1: copy as fast as the window draws (the old
+        // PELLICLE_TEST_UNPACED=1: copy as fast as the window draws (the old
         // behaviour), for comparison.
-        let paced = std::env::var_os("CLIPFALL_TEST_UNPACED").is_none();
+        let paced = std::env::var_os("PELLICLE_TEST_UNPACED").is_none();
         if paced {
             win.set_fps(60);
         }
@@ -2447,7 +2463,7 @@ pub(crate) mod tests {
             "no frames from the window"
         );
         let params = shared.params.lock().unwrap().clone().unwrap();
-        let out = std::env::temp_dir().join("clipfall-window-test.mkv");
+        let out = std::env::temp_dir().join("pellicle-window-test.mkv");
         crate::mux::write_mkv(
             &out,
             &crate::mux::VideoTrack::only(params.clone()),
@@ -2496,22 +2512,22 @@ pub(crate) mod tests {
     /// gamescope and the built shim:
     ///   cargo build -p pellicle-glcap --bins --examples && \
     ///   cargo test -p pellicle-recorder gl_shim_e2e -- --ignored --nocapture
-    /// `CLIPFALL_TEST_E2E_DRIVER=radeon` renders on the AMD iGPU (radeonsi);
-    /// `CLIPFALL_TEST_GL_MODE` is `glx` (default), `glx-gpa`, `glx-core` or `egl`.
-    /// `CLIPFALL_TEST_GL_APP=glxgears` (any program) records that instead and
+    /// `PELLICLE_TEST_E2E_DRIVER=radeon` renders on the AMD iGPU (radeonsi);
+    /// `PELLICLE_TEST_GL_MODE` is `glx` (default), `glx-gpa`, `glx-core` or `egl`.
+    /// `PELLICLE_TEST_GL_APP=glxgears` (any program) records that instead and
     /// only checks the clip isn't black; another build of the test app (such
     /// as the i686 one) gets the colour check too.
     #[test]
     #[ignore]
     fn gl_shim_e2e() {
-        let launcher = built("clipfall-gl");
+        let launcher = built("pellicle-gl");
         let app = built("examples/gl_quadrants");
         assert!(
-            launcher.exists() && app.exists() && built("libclipfall_glcap.so").exists(),
-            "build clipfall-glcap (bins and examples) first"
+            launcher.exists() && app.exists() && built("libpellicle_glcap.so").exists(),
+            "build pellicle-glcap (bins and examples) first"
         );
-        let mode = std::env::var("CLIPFALL_TEST_GL_MODE").unwrap_or_else(|_| "glx".into());
-        let other = std::env::var("CLIPFALL_TEST_GL_APP").ok();
+        let mode = std::env::var("PELLICLE_TEST_GL_MODE").unwrap_or_else(|_| "glx".into());
+        let other = std::env::var("PELLICLE_TEST_GL_APP").ok();
         let name = other
             .as_deref()
             .and_then(|p| std::path::Path::new(p).file_name())
@@ -2524,14 +2540,14 @@ pub(crate) mod tests {
             8,
             |dir, cmd| {
                 // The player put the app on the allow list: the launcher and
-                // the shim read this (CLIPFALL_CONFIG_DIR is `dir`).
+                // the shim read this (PELLICLE_CONFIG_DIR is `dir`).
                 let local = pellicle_gamecap::policy::Local {
                     allow: vec![name.clone()],
                     ..Default::default()
                 };
                 std::fs::write(dir.join("game-capture"), local.format()).unwrap();
                 cmd.arg(format!(
-                    "CLIPFALL_LAYER_LOG={}",
+                    "PELLICLE_LAYER_LOG={}",
                     dir.join("capture.log").display()
                 ))
                 .arg(format!(
@@ -2549,7 +2565,7 @@ pub(crate) mod tests {
                     None => cmd.arg(&launcher).arg(&app).arg(&mode).arg("20"),
                 };
             },
-            &format!("clipfall-gl-e2e-{name}-{mode}.mkv"),
+            &format!("pellicle-gl-e2e-{name}-{mode}.mkv"),
         );
         let out = rec.clip.clone().expect("no game frames arrived");
         if name == "gl_quadrants" {
@@ -2588,15 +2604,15 @@ pub(crate) mod tests {
 
     /// The shim's own policy check, without the launcher: preloaded straight
     /// into an app that isn't on the allow list, and into an allowed one
-    /// started with `CLIPFALL_CAPTURE_DISABLE=1`. The recorder is listening
+    /// started with `PELLICLE_CAPTURE_DISABLE=1`. The recorder is listening
     /// and would accept both; neither may connect. Same requirements as
     /// `gl_shim_e2e`.
     #[test]
     #[ignore]
     fn gl_shim_policy_e2e() {
-        let shim = built("libclipfall_glcap.so");
+        let shim = built("libpellicle_glcap.so");
         let app = built("examples/gl_quadrants");
-        assert!(shim.exists() && app.exists(), "build clipfall-glcap first");
+        assert!(shim.exists() && app.exists(), "build pellicle-glcap first");
         let (node, _) = e2e_node();
         for (case, allowed, disable) in [("unlisted", false, false), ("disabled", true, true)] {
             let rec = record_game(
@@ -2612,17 +2628,17 @@ pub(crate) mod tests {
                         std::fs::write(dir.join("game-capture"), local.format()).unwrap();
                     }
                     if disable {
-                        cmd.arg("CLIPFALL_CAPTURE_DISABLE=1");
+                        cmd.arg("PELLICLE_CAPTURE_DISABLE=1");
                     }
                     cmd.arg(format!("LD_PRELOAD={}", shim.display()))
                         .arg(format!(
-                            "CLIPFALL_LAYER_LOG={}",
+                            "PELLICLE_LAYER_LOG={}",
                             dir.join("capture.log").display()
                         ))
                         .arg(&app)
                         .args(["glx", "20"]);
                 },
-                "clipfall-gl-policy.mkv",
+                "pellicle-gl-policy.mkv",
             );
             let log =
                 std::fs::read_to_string(rec.dir.path().join("capture.log")).unwrap_or_default();

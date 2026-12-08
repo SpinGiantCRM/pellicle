@@ -9,7 +9,7 @@ rust-version.workspace = true
 repository.workspace = true
 
 [lib]
-name = "clipfall_vklayer"
+name = "pellicle_vklayer"
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]

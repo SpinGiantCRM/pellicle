@@ -1,5 +1,6 @@
-//! Clipfall's OpenGL capture shim, preloaded into OpenGL games by the
-//! `clipfall-gl` launcher (`LD_PRELOAD`).
+//! OpenGL capture shim, preloaded into OpenGL games by the `pellicle-gl`
+//! launcher (`LD_PRELOAD`). Its names (log prefix, environment variables)
+//! are the app's, chosen at build time: see [`pellicle_gamecap::brand`].
 //!
 //! Written from the GLX 1.4, EGL 1.5, `GL_EXT_memory_object(_fd)`,
 //! `GL_EXT_semaphore(_fd)` and Vulkan specifications; no other capture
@@ -13,7 +14,7 @@
 //!
 //! Rules, because this runs inside someone else's game:
 //! - nothing happens at load: work starts at the first swap, and only when
-//!   Clipfall's game policy allows recording this process;
+//!   the game policy allows recording this process;
 //! - the real swap is always called, whatever capture does;
 //! - never block (no CPU waits on the GPU, non-blocking sockets), never
 //!   raise SIGPIPE, never leave GL state changed or GL errors behind;
@@ -32,11 +33,13 @@ use std::sync::atomic::{AtomicPtr, AtomicU8, Ordering};
 
 // ------------------------------------------------------------ logging
 
-/// Debug log, only when `CLIPFALL_LAYER_LOG` names a file (shared with the
+/// Debug log, only when `<ENV>_LAYER_LOG` names a file (shared with the
 /// Vulkan layer, so one setting covers both).
 pub(crate) fn log(msg: &str) {
     static PATH: OnceLock<Option<String>> = OnceLock::new();
-    let Some(p) = PATH.get_or_init(|| std::env::var("CLIPFALL_LAYER_LOG").ok()) else {
+    let Some(p) = PATH.get_or_init(|| {
+        pellicle_gamecap::brand::var_os("LAYER_LOG").and_then(|v| v.into_string().ok())
+    }) else {
         return;
     };
     use std::io::Write;
@@ -45,7 +48,12 @@ pub(crate) fn log(msg: &str) {
         .append(true)
         .open(p)
     {
-        let _ = writeln!(f, "[clipfall-gl {}] {msg}", std::process::id());
+        let _ = writeln!(
+            f,
+            "[{}-gl {}] {msg}",
+            pellicle_gamecap::brand::NAME,
+            std::process::id()
+        );
     }
 }
 
@@ -73,8 +81,11 @@ static GATE: AtomicU8 = AtomicU8::new(GATE_UNKNOWN);
 /// (`LD_PRELOAD` is inherited by every child).
 fn skip_reason() -> Option<String> {
     use pellicle_gamecap::policy::{self, Decision};
-    if std::env::var("CLIPFALL_CAPTURE_DISABLE").is_ok_and(|v| v.trim() == "1") {
-        return Some("CLIPFALL_CAPTURE_DISABLE=1".into());
+    if pellicle_gamecap::brand::flag("CAPTURE_DISABLE") {
+        return Some(format!(
+            "{}=1",
+            pellicle_gamecap::brand::var("CAPTURE_DISABLE")
+        ));
     }
     let who = policy::Who::current();
     match policy::decide(&who, &policy::Local::load(), policy::forced_by_env()) {

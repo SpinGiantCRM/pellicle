@@ -211,7 +211,7 @@ mod tests {
     fn allow_list_round_trip() {
         let dir = std::env::temp_dir().join(format!("pellicle-consent-{}", std::process::id()));
         let list = AllowList::at(dir.join("broker-allowed"));
-        let a = Identity::Exe("/usr/bin/clipfalld".into());
+        let a = Identity::Exe("/usr/bin/recorderd".into());
         let b = Identity::Flatpak("org.example.App".into());
         assert!(!list.allows(&a));
         list.allow(&a).unwrap();

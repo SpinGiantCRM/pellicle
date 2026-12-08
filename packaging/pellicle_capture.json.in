@@ -1,0 +1,18 @@
+{
+  "file_format_version": "1.2.0",
+  "layer": {
+    "name": "@LAYER_NAME@",
+    "type": "GLOBAL",
+    "library_path": "@LIBRARY@",
+    "library_arch": "@ARCH@",
+    "api_version": "1.4.0",
+    "implementation_version": "1",
+    "description": "@DESCRIPTION@",
+    "functions": {
+      "vkNegotiateLoaderLayerInterfaceVersion": "pellicle_vkNegotiateLoaderLayerInterfaceVersion"
+    },
+    "disable_environment": {
+      "@ENV@_CAPTURE_DISABLE": "1"
+    }
+  }
+}

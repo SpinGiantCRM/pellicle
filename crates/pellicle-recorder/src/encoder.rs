@@ -16,10 +16,10 @@ pub const TIME_BASE: ff::AVRational = ff::AVRational {
     den: 1_000_000,
 };
 
-/// Encoder name for a Clipfall codec setting.
+/// NVENC encoder for a codec: `av1`, `hevc` (also `hevc_10bit`) or `h264`.
 pub fn encoder_name(codec: &str) -> &'static str {
     match codec {
-        "hevc" | "h265" | "hevc_10bit" | "hevc_hdr" => "hevc_nvenc",
+        "hevc" | "h265" | "hevc_10bit" => "hevc_nvenc",
         "h264" => "h264_nvenc",
         _ => "av1_nvenc",
     }
@@ -47,19 +47,27 @@ pub struct Tuning {
 }
 
 impl Tuning {
-    /// What a Clipfall quality setting has meant so far: p5, `hq`, VBR at
-    /// the quality's CQ, no extra tools. `lossless` is for reference captures.
-    pub fn for_quality(quality: &str) -> Self {
-        let lossless = quality == "lossless";
+    /// p5, `hq`, VBR at `cq`, no extra tools: what every GPU with NVENC
+    /// can do.
+    pub fn plain(cq: u32) -> Self {
         Self {
-            preset: if lossless { "p7" } else { "p5" }.into(),
-            tune: if lossless { "lossless" } else { "hq" }.into(),
-            cq: cq_for(quality),
+            preset: "p5".into(),
+            tune: "hq".into(),
+            cq,
             spatial_aq: false,
             temporal_aq: false,
             lookahead: 0,
             multipass: "disabled".into(),
             high_bit_depth: false,
+        }
+    }
+
+    /// Lossless (p7), for reference captures.
+    pub fn lossless() -> Self {
+        Self {
+            preset: "p7".into(),
+            tune: "lossless".into(),
+            ..Self::plain(0)
         }
     }
 
@@ -88,38 +96,25 @@ impl Tuning {
     }
 }
 
-/// The encoder priority for a config: `quality`, `balanced`, `small` or
-/// `low_gpu`, or (empty) what the old quality name meant.
-pub fn priority_of(priority: &str, quality: &str) -> &'static str {
-    match priority {
-        "quality" => "quality",
-        "small" => "small",
-        "low_gpu" => "low_gpu",
-        "balanced" => "balanced",
-        _ => match quality {
-            "ultra" => "quality",
-            "high" | "medium" => "small",
-            _ => "balanced",
-        },
-    }
-}
-
-/// Keyframe interval for a priority (the encoder study: a 2 s GOP is 9%
+/// Keyframe interval for a profile (the encoder study: a 2 s GOP is 9%
 /// smaller than 1 s; saves cut on keyframes, so at most a GOP extra).
-pub fn gop_us(priority: &str) -> i64 {
-    match priority {
+pub fn gop_us(profile: &str) -> i64 {
+    match profile {
         "low_gpu" | "quality" | "balanced" | "small" => 2_000_000,
         _ => 1_000_000,
     }
 }
 
-/// A priority's NVENC settings, best first: each later entry drops a tool
+/// A profile's NVENC settings, best first: each later entry drops a tool
 /// an older GPU or driver may lack (multipass, lookahead, AQ), so opening
-/// falls down the list until one works. Tools from the encoder study
-/// (`docs/perf/encoder-study.md`). Quality levels stay the old qualities'
-/// CQs (ultra 19, very high 23, high 27) until the game references are
-/// measured; 10-bit stays opt-in until exports take 10-bit input.
-pub fn tunings_for(priority: &str, codec: &str) -> Vec<Tuning> {
+/// falls down the list until one works. Tools chosen by measuring
+/// game footage; CQ 19 / 23 / 27 for quality / balanced /
+/// small. 10-bit stays opt-in until exports take 10-bit input. Unknown
+/// profiles get `balanced`'s.
+pub fn tunings_for(profile: &str, codec: &str) -> Vec<Tuning> {
+    if profile == "lossless" {
+        return vec![Tuning::lossless()];
+    }
     let cq = |c: u32| c;
     let t = |preset: &str, tune: &str, cq: u32, la: u32, mp: &str, hbd: bool, taq: bool| Tuning {
         preset: preset.into(),
@@ -132,7 +127,7 @@ pub fn tunings_for(priority: &str, codec: &str) -> Vec<Tuning> {
         high_bit_depth: hbd && encoder_name(codec) != "h264_nvenc",
         // (`hbd` is false in every list for now: see above.)
     };
-    let mut v = match priority {
+    let mut v = match profile {
         "quality" => vec![
             t("p6", "hq", cq(19), 8, "qres", false, true),
             t("p6", "hq", cq(19), 8, "disabled", false, false),
@@ -154,16 +149,6 @@ pub fn tunings_for(priority: &str, codec: &str) -> Vec<Tuning> {
     };
     v.dedup();
     v
-}
-
-/// Constant-quality level for a Clipfall quality setting (lower is better).
-pub fn cq_for(quality: &str) -> u32 {
-    match quality {
-        "ultra" => 19,
-        "very_high" => 23,
-        "high" => 27,
-        _ => 31,
-    }
 }
 
 pub(crate) fn check(r: i32, what: &str) -> Result<()> {
@@ -694,8 +679,8 @@ mod tuning_tests {
     }
 
     #[test]
-    fn quality_settings_keep_their_meaning() {
-        let o = Tuning::for_quality("very_high").options("av1");
+    fn plain_settings() {
+        let o = Tuning::plain(23).options("av1");
         assert_eq!(get(&o, "preset"), Some("p5"));
         assert_eq!(get(&o, "tune"), Some("hq"));
         assert_eq!(get(&o, "rc"), Some("vbr"));
@@ -705,11 +690,7 @@ mod tuning_tests {
     }
 
     #[test]
-    fn priorities_and_their_fallbacks() {
-        assert_eq!(priority_of("", "ultra"), "quality");
-        assert_eq!(priority_of("", "very_high"), "balanced");
-        assert_eq!(priority_of("", "medium"), "small");
-        assert_eq!(priority_of("low_gpu", "ultra"), "low_gpu");
+    fn profiles_and_their_fallbacks() {
         for p in ["quality", "balanced", "small", "low_gpu"] {
             let av1 = tunings_for(p, "av1");
             assert!(av1.len() >= 2, "{p}: a fallback");
@@ -723,16 +704,17 @@ mod tuning_tests {
             assert!(av1.iter().chain(&hevc).all(|t| !t.high_bit_depth));
         }
         assert!(tunings_for("small", "av1")[0].cq > tunings_for("quality", "av1")[0].cq);
-        assert_eq!(tunings_for("balanced", "av1")[0].cq, cq_for("very_high"));
+        assert_eq!(tunings_for("balanced", "av1")[0].cq, 23);
+        assert_eq!(tunings_for("lossless", "hevc"), [Tuning::lossless()]);
         assert_eq!(gop_us("balanced"), 2_000_000);
     }
 
     #[test]
     fn lossless_and_high_bit_depth() {
-        let o = Tuning::for_quality("lossless").options("hevc");
+        let o = Tuning::lossless().options("hevc");
         assert_eq!(get(&o, "tune"), Some("lossless"));
         assert_eq!(get(&o, "cq"), None, "no rate control for lossless");
-        let mut t = Tuning::for_quality("high");
+        let mut t = Tuning::plain(27);
         t.high_bit_depth = true;
         assert_eq!(get(&t.options("av1"), "highbitdepth"), Some("1"));
         assert_eq!(get(&t.options("hevc"), "highbitdepth"), Some("1"));

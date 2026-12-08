@@ -1,4 +1,6 @@
-//! Clipfall's Vulkan capture layer, loaded into games by the Vulkan loader.
+//! Vulkan capture layer, loaded into games by the Vulkan loader. Its names
+//! (log prefix, environment variables) are the app's, chosen at build time:
+//! see [`pellicle_gamecap::brand`].
 //!
 //! Written from the Vulkan specification and the loader's layer-interface
 //! documentation. It hooks only what capture needs (instance/device creation
@@ -118,10 +120,12 @@ fn device_data(k: usize) -> Option<Arc<DeviceData>> {
     DEVICES.lock().ok()?.as_ref()?.get(&k).cloned()
 }
 
-/// Debug log, only when `CLIPFALL_LAYER_LOG` names a file.
+/// Debug log, only when `<ENV>_LAYER_LOG` names a file.
 pub(crate) fn log(msg: &str) {
     static PATH: OnceLock<Option<String>> = OnceLock::new();
-    let Some(p) = PATH.get_or_init(|| std::env::var("CLIPFALL_LAYER_LOG").ok()) else {
+    let Some(p) = PATH.get_or_init(|| {
+        pellicle_gamecap::brand::var_os("LAYER_LOG").and_then(|v| v.into_string().ok())
+    }) else {
         return;
     };
     use std::io::Write;
@@ -130,7 +134,12 @@ pub(crate) fn log(msg: &str) {
         .append(true)
         .open(p)
     {
-        let _ = writeln!(f, "[clipfall-layer {}] {msg}", std::process::id());
+        let _ = writeln!(
+            f,
+            "[{}-layer {}] {msg}",
+            pellicle_gamecap::brand::NAME,
+            std::process::id()
+        );
     }
 }
 
@@ -158,14 +167,14 @@ fn skip_reason() -> Option<String> {
 // ------------------------------------------------------------ entry points
 
 #[unsafe(no_mangle)]
-pub unsafe extern "system" fn clipfall_vkNegotiateLoaderLayerInterfaceVersion(
+pub unsafe extern "system" fn pellicle_vkNegotiateLoaderLayerInterfaceVersion(
     p: *mut NegotiateLayerInterface,
 ) -> vk::Result {
     let Some(n) = (unsafe { p.as_mut() }) else {
         return vk::Result::ERROR_INITIALIZATION_FAILED;
     };
     // Decline to load (the loader then skips this layer entirely) in games
-    // Clipfall mustn't touch: anti-cheat, switched off, or not a known game.
+    // the app mustn't touch: anti-cheat, switched off, or not a known game.
     if let Some(reason) = guard("policy", skip_reason).flatten() {
         log(&format!("not loading: {reason}"));
         return vk::Result::ERROR_INITIALIZATION_FAILED;
@@ -248,7 +257,7 @@ unsafe extern "system" fn get_device_proc_addr(
 
 // ------------------------------------------------------------ instance
 
-// Clippy 1.95 wants the loader-chain walk rewritten; it stays as Clipfall has it
+// Clippy 1.95 wants the loader-chain walk rewritten; it stays as it was first written
 // until a real Steam session is confirmed to record (then simplify).
 #[allow(clippy::nonminimal_bool)]
 unsafe extern "system" fn create_instance(
@@ -329,7 +338,7 @@ unsafe extern "system" fn destroy_instance(
 
 // ------------------------------------------------------------ device
 
-// Clippy 1.95 wants the loader-chain walk rewritten; it stays as Clipfall has it
+// Clippy 1.95 wants the loader-chain walk rewritten; it stays as it was first written
 // until a real Steam session is confirmed to record (then simplify).
 #[allow(clippy::nonminimal_bool)]
 unsafe extern "system" fn create_device(

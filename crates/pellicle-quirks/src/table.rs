@@ -351,7 +351,7 @@ mod tests {
     }
 
     #[test]
-    fn kwin_ranges_match_nanoleafs_contract() {
+    fn kwin_ranges_match_the_shipped_contract() {
         for v in ["6.7.5", "6.7.5-3.1", "6.8.0", "6.8.1", " 6.8.0 "] {
             let q = Table::builtin().resolve(&system(Family::KWin, Some(v), None));
             assert!(q.colour_contract_verified, "{v}");

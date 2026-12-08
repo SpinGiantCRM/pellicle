@@ -16,7 +16,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # 1.95: the oldest Rust pellicle supports (Nanoleaf builds with it).
+        # 1.95: the oldest Rust pellicle supports.
         toolchain: [stable, "1.95"]
     steps:
       - uses: actions/checkout@v4
@@ -33,6 +33,20 @@ jobs:
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - name: Test
         run: dbus-run-session -- cargo test --workspace --locked
+
+  neutral:
+    name: No app names
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: pellicle names no app
+        # Apps that use pellicle are credited in these files only.
+        run: |
+          if git grep -nIiE 'clipfall|nanoleaf|MOMENT_' -- . \
+              ':!README.md' ':!PROVENANCE.md' ':!THIRD_PARTY_NOTICES.md' ':!.github/workflows/ci.yml'; then
+            echo "::error::app-specific names belong in the app, not in pellicle"
+            exit 1
+          fi
 
   deny:
     name: cargo-deny

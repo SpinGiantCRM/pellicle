@@ -21,9 +21,13 @@ request which you ran, on which GPU, driver and compositor.
 ## What to keep in mind
 
 - **Compatibility contracts** ([docs/DESIGN.md](docs/DESIGN.md#compatibility-contracts)):
-  the game layer and GL shim names, `CLIPFALL_*` variables, socket paths and the
-  protocol version are relied on by installed games and launch options. Don't change
-  them without a migration plan.
+  apps brand the game layer and GL shim at build time
+  (`pellicle_gamecap::brand`), and installed games and launch options rely on the
+  resulting variable names and socket paths, and on the protocol version. Don't
+  change how a brand maps to names without a migration plan.
+- **No app names or app settings in pellicle.** Everything app-specific comes from
+  the app: its identity, folders, token naming and every recorder setting.
+  `RecorderConfig` has no `Default` on purpose. CI fails if an app's name shows up.
 - **Compositor behaviour is data.** A workaround for one compositor or driver
   version belongs in `crates/pellicle-quirks/src/builtin.toml` with the evidence for
   it ([docs/QUIRKS.md](docs/QUIRKS.md)), not in an `if` in the stream code.

@@ -1,15 +1,16 @@
 //! What the recorder is asked to do, and what it reports back.
 //!
 //! These types hold only recorder settings. An app keeps its own settings
-//! file and fills a [`RecorderConfig`] from it (Clipfall maps its
-//! `CaptureConfig` field for field; the names match on purpose).
+//! file and fills every field of a [`RecorderConfig`] from it: pellicle
+//! ships no defaults.
 
 use std::path::PathBuf;
 
-/// Recorder settings. `Default` gives a 60 fps AV1 screen recorder with a
-/// five-minute buffer and one game-audio track.
+/// Recorder settings, all chosen by the app.
 #[derive(Debug, Clone, PartialEq)]
 pub struct RecorderConfig {
+    /// Names the recorder goes by on the desktop.
+    pub app: AppIdentity,
     /// What to record: `screen` (a monitor, through the screen-cast portal),
     /// `game` (games, through the Vulkan layer or GL shim; no screen
     /// fallback) or `window` (one window, by app id or title).
@@ -43,46 +44,18 @@ pub struct RecorderConfig {
     pub buffer_memory_mb: u32,
     /// Where the buffer spills to (each instance uses `<spill_dir>/<pid>/`).
     pub spill_dir: String,
-    /// `av1`, `hevc` or `h264`.
+    /// `av1`, `hevc`, `hevc_10bit` (10-bit encodes, where the GPU can) or
+    /// `h264`.
     pub codec: String,
-    /// Quality preset name (e.g. `very_high`).
-    pub quality: String,
-    /// What the encoder favours: `quality`, `balanced`, `small` (files) or
-    /// `low_gpu`; empty follows `quality` (ultra -> quality, very high ->
-    /// balanced, high and medium -> small).
-    pub priority: String,
-    /// NVENC settings chosen by hand, over the priority's (empty fields keep
+    /// Encoder profile, what the encoder favours: `quality`, `balanced`,
+    /// `small` (files), `low_gpu` or `lossless` (see
+    /// [`crate::config::PROFILES`]).
+    pub profile: String,
+    /// NVENC settings chosen by hand, over the profile's (empty fields keep
     /// them).
     pub encoder_advanced: EncoderAdvanced,
     /// The recorded audio tracks, in order.
     pub audio_sources: Vec<AudioSource>,
-}
-
-impl Default for RecorderConfig {
-    fn default() -> Self {
-        Self {
-            native_source: "screen".into(),
-            native_monitors: "one".into(),
-            native_window: Vec::new(),
-            native_window_title: String::new(),
-            games_off: Vec::new(),
-            games_force: Vec::new(),
-            games_flatpak: Vec::new(),
-            games_flatpak_force: Vec::new(),
-            games_allow: Vec::new(),
-            native_encoder: "auto".into(),
-            native_device: String::new(),
-            fps: 60,
-            buffer_secs: 300,
-            buffer_memory_mb: 0,
-            spill_dir: String::new(),
-            codec: "av1".into(),
-            quality: "very_high".into(),
-            priority: String::new(),
-            encoder_advanced: EncoderAdvanced::default(),
-            audio_sources: vec![AudioSource::of("game")],
-        }
-    }
 }
 
 impl RecorderConfig {
@@ -92,15 +65,45 @@ impl RecorderConfig {
     }
 }
 
+/// The encoder profiles: what the encoder favours. `quality`, `balanced`,
+/// `small` (files), `low_gpu` (encoder load), or `lossless` (reference
+/// captures).
+pub const PROFILES: &[&str] = &["quality", "balanced", "small", "low_gpu", "lossless"];
+
+/// The names a recorder goes by: its PipeWire audio nodes are
+/// `<id>-<track>`, described as `<name> (<track>)`, and its screen stream is
+/// `<id>-recorder`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AppIdentity {
+    /// Short lowercase name (`[a-z0-9-]`), e.g. `myapp`.
+    pub id: String,
+    /// Display name, e.g. `My App`.
+    pub name: String,
+    /// PipeWire `application.name`s whose audio is never recorded: the app's
+    /// own other processes (a clip player, say).
+    pub ignore_audio_apps: Vec<String>,
+}
+
+impl AppIdentity {
+    #[cfg(test)]
+    pub(crate) fn test() -> Self {
+        Self {
+            id: "pellicle-test".into(),
+            name: "pellicle test".into(),
+            ignore_audio_apps: Vec::new(),
+        }
+    }
+}
+
 /// NVENC settings chosen by hand (names as FFmpeg's `av1_nvenc` options).
-/// Empty or `None` fields keep what the quality setting gives.
+/// Empty or `None` fields keep what the profile gives.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct EncoderAdvanced {
     /// `p1`..`p7`.
     pub preset: String,
     /// `hq`, `uhq`, `ll` or `ull`.
     pub tune: String,
-    /// Constant-quality level; 0 keeps the quality's.
+    /// Constant-quality level; 0 keeps the profile's.
     pub cq: u32,
     pub spatial_aq: Option<bool>,
     pub temporal_aq: Option<bool>,

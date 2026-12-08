@@ -160,15 +160,16 @@ pub struct EncoderInfo {
 }
 
 #[cfg(test)]
-pub fn open(choice: &Choice, codec: &str, quality: &str, fps: u32) -> Result<Box<dyn Backend>> {
-    open_tuned(choice, codec, quality, None, fps)
+pub fn open(choice: &Choice, codec: &str, profile: &str, fps: u32) -> Result<Box<dyn Backend>> {
+    open_tuned(choice, codec, profile, None, fps)
 }
 
-/// [`open`] with NVENC settings given (`None`: from the quality setting).
+/// An encoder for a profile (see [`crate::config::PROFILES`]), with the
+/// NVENC settings to try given (`None`: the profile's own).
 pub fn open_tuned(
     choice: &Choice,
     codec: &str,
-    quality: &str,
+    profile: &str,
     tunings: Option<&[(String, crate::encoder::Tuning)]>,
     fps: u32,
 ) -> Result<Box<dyn Backend>> {
@@ -183,15 +184,15 @@ pub fn open_tuned(
             scratch: None,
             codec: codec.into(),
             tunings: tunings.map(|t| t.to_vec()).unwrap_or_else(|| {
-                vec![(
-                    codec.to_string(),
-                    crate::encoder::Tuning::for_quality(quality),
-                )]
+                crate::encoder::tunings_for(profile, codec)
+                    .into_iter()
+                    .map(|t| (codec.to_string(), t))
+                    .collect()
             }),
             used: None,
             fps,
         }),
-        Choice::Vaapi(node) => Box::new(Vaapi::new(node, codec, quality, fps)?),
+        Choice::Vaapi(node) => Box::new(Vaapi::new(node, codec, profile, fps)?),
     })
 }
 
@@ -715,12 +716,12 @@ struct Vaapi {
     sources: HashMap<i32, (*mut c_void, Source)>,
     targets: HashMap<VASurfaceID, ([*mut c_void; 2], Target)>,
     codec: String,
-    quality: String,
+    profile: String,
     fps: u32,
 }
 
 impl Vaapi {
-    fn new(node: &str, codec: &str, quality: &str, fps: u32) -> Result<Self> {
+    fn new(node: &str, codec: &str, profile: &str, fps: u32) -> Result<Self> {
         let egl = egl::Egl::for_node(node)?;
         egl.make_current()?;
         let conv = Converter::new(egl).context("GL conversion")?;
@@ -735,7 +736,7 @@ impl Vaapi {
             sources: HashMap::new(),
             targets: HashMap::new(),
             codec: codec.into(),
-            quality: quality.into(),
+            profile: profile.into(),
             fps,
         })
     }
@@ -838,7 +839,7 @@ impl Backend for Vaapi {
             let enc = VaapiEncoder::new(
                 &self.node,
                 &self.codec,
-                &self.quality,
+                &self.profile,
                 f.size.0,
                 f.size.1,
                 self.fps,
@@ -927,7 +928,7 @@ impl Backend for Vaapi {
             name: name.into(),
             preset: String::new(),
             tune: String::new(),
-            cq: crate::vaapi::qp_for(name, &self.quality).max(0) as u32,
+            cq: crate::vaapi::qp_for(name, &self.profile).max(0) as u32,
         }
     }
 }
@@ -986,7 +987,7 @@ pub(crate) mod tests {
     ];
 
     fn test_node() -> String {
-        std::env::var("CLIPFALL_TEST_VAAPI")
+        std::env::var("PELLICLE_TEST_VAAPI")
             .ok()
             .or_else(|| crate::vaapi::encode_nodes().into_iter().next())
             .expect("a VA-API encode node")
@@ -1081,11 +1082,11 @@ pub(crate) mod tests {
     #[ignore]
     fn nvenc_colour_bars() {
         let px: &'static [u8] = Box::leak(bars_bgrx().into_boxed_slice());
-        let mut bad = crate::encoder::Tuning::for_quality("ultra");
+        let mut bad = crate::encoder::Tuning::plain(19);
         bad.tune = "no-such-tune".into();
-        let good = crate::encoder::Tuning::for_quality("ultra");
+        let good = crate::encoder::Tuning::plain(19);
         let tunings = [("hevc".to_string(), bad), ("hevc".to_string(), good)];
-        let mut be = open_tuned(&Choice::Nvenc, "hevc", "ultra", Some(&tunings), 30).unwrap();
+        let mut be = open_tuned(&Choice::Nvenc, "hevc", "quality", Some(&tunings), 30).unwrap();
         encode_and_check(
             &mut *be,
             || Pixels::Shm {
@@ -1100,12 +1101,12 @@ pub(crate) mod tests {
     }
 
     /// Shared-memory path: BGRx bytes uploaded, converted, encoded.
-    ///   CLIPFALL_TEST_VAAPI=/dev/dri/renderD129 cargo test -p pellicle-recorder -- --ignored
+    ///   PELLICLE_TEST_VAAPI=/dev/dri/renderD129 cargo test -p pellicle-recorder -- --ignored
     #[test]
     #[ignore]
     fn vaapi_shm_colour_bars() {
         let px: &'static [u8] = Box::leak(bars_bgrx().into_boxed_slice());
-        let mut be = Vaapi::new(&test_node(), "hevc", "ultra", 30).unwrap();
+        let mut be = Vaapi::new(&test_node(), "hevc", "quality", 30).unwrap();
         encode_and_check(
             &mut be,
             || Pixels::Shm {
@@ -1154,7 +1155,7 @@ pub(crate) mod tests {
             assert!(!dev.is_null());
 
             let px = bars_bgrx();
-            let mut be = Vaapi::new(&node, "hevc", "ultra", 30).unwrap();
+            let mut be = Vaapi::new(&node, "hevc", "quality", 30).unwrap();
             be.conv.upload(W, H, W * 4, &px).unwrap();
             let mods = be.modifiers(egl::DRM_FORMAT_XRGB8888);
             assert!(!mods.is_empty());

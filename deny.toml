@@ -21,7 +21,7 @@ ignore = true
 
 [advisories]
 yanked = "deny"
-# Vulnerabilities always fail. "Unmaintained" notices only for crates Clipfall
+# Vulnerabilities always fail. "Unmaintained" notices only for crates pellicle
 # uses directly; transitive ones are for their users to replace.
 unmaintained = "workspace"
 ignore = [

@@ -1,4 +1,4 @@
-//! Which programs Clipfall records, shared by the layer (which declines to
+//! Which programs get recorded, shared by the layer (which declines to
 //! load) and the recorder (which refuses the connection), so both agree.
 //!
 //! - Steam games: recorded unless switched off, or on the anti-cheat list
@@ -6,10 +6,10 @@
 //! - Flatpak games: only ones the player enabled; anti-cheat ones also need
 //!   turning on.
 //! - Anything else: only programs on the allow list.
-//! - `CLIPFALL_CAPTURE=1` in the environment always records.
+//! - `<ENV>_CAPTURE=1` in the environment always records (see [`crate::brand`]).
 //!
 //! The daemon writes the player's choices to a small text file the layer can
-//! read without parsing Clipfall's config (see [`Local`]).
+//! read without parsing the app's config (see [`Local`]).
 
 use std::path::PathBuf;
 
@@ -51,8 +51,7 @@ impl Local {
     }
 
     pub fn format(&self) -> String {
-        let mut s =
-            String::from("# Written by Clipfall: game capture choices for its Vulkan layer.\n");
+        let mut s = String::from("# Game capture choices for the capture layer and GL shim.\n");
         for v in &self.off {
             s += &format!("off {v}\n");
         }
@@ -72,7 +71,7 @@ impl Local {
     }
 
     /// The choices visible to this process (host config, or inside a Flatpak
-    /// the copy Clipfall writes into the app's data folder).
+    /// the copy the app writes into its data folder).
     pub fn load() -> Self {
         policy_path()
             .and_then(|p| std::fs::read_to_string(p).ok())
@@ -129,9 +128,9 @@ impl Who {
     }
 }
 
-/// Whether `CLIPFALL_CAPTURE=1` is set (record regardless).
+/// Whether `<ENV>_CAPTURE=1` is set (record regardless).
 pub fn forced_by_env() -> bool {
-    std::env::var("CLIPFALL_CAPTURE").is_ok_and(|v| v.trim() == "1")
+    crate::brand::flag("CAPTURE")
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -194,17 +193,20 @@ fn env_path(k: &str) -> Option<PathBuf> {
         .map(PathBuf::from)
 }
 
-/// Clipfall's folder for the layer: inside a Flatpak the app's own data
-/// folder (`$XDG_DATA_HOME/clipfall-app`, which Clipfall can reach as
-/// `~/.var/app/ID/data/clipfall-app`); otherwise Clipfall's config folder.
+/// The app's folder for the layer: inside a Flatpak the game's own data
+/// folder (`$XDG_DATA_HOME/<DIR>`, which the app reaches as
+/// `~/.var/app/ID/data/<DIR>`); otherwise the app's config folder
+/// (`$<ENV>_CONFIG_DIR`, else `$XDG_CONFIG_HOME/<DIR>`). Names from
+/// [`crate::brand`].
 fn dir() -> Option<PathBuf> {
+    use crate::brand;
     if std::env::var_os("FLATPAK_ID").is_some() {
-        return env_path("XDG_DATA_HOME").map(|d| d.join("clipfall-app"));
+        return env_path("XDG_DATA_HOME").map(|d| d.join(brand::DIR));
     }
-    env_path("CLIPFALL_CONFIG_DIR")
-        .or_else(|| env_path("MOMENT_CONFIG_DIR"))
-        .or_else(|| env_path("XDG_CONFIG_HOME").map(|d| d.join("clipfall-app")))
-        .or_else(|| env_path("HOME").map(|h| h.join(".config/clipfall-app")))
+    brand::var_os("CONFIG_DIR")
+        .map(PathBuf::from)
+        .or_else(|| env_path("XDG_CONFIG_HOME").map(|d| d.join(brand::DIR)))
+        .or_else(|| env_path("HOME").map(|h| h.join(".config").join(brand::DIR)))
 }
 
 /// Where the player's choices are written for the layer.
@@ -212,9 +214,14 @@ pub fn policy_path() -> Option<PathBuf> {
     dir().map(|d| d.join("game-capture"))
 }
 
-/// Folder Clipfall uses inside a Flatpak app's data (host path).
+/// The app's folder inside a Flatpak game's data (host path).
 pub fn flatpak_dir(app_id: &str) -> Option<PathBuf> {
-    env_path("HOME").map(|h| h.join(".var/app").join(app_id).join("data/clipfall-app"))
+    env_path("HOME").map(|h| {
+        h.join(".var/app")
+            .join(app_id)
+            .join("data")
+            .join(crate::brand::DIR)
+    })
 }
 
 #[cfg(test)]

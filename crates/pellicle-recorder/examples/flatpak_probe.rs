@@ -1,5 +1,5 @@
 //! Run inside a Flatpak sandbox to check game capture's plumbing there:
-//! creates a Vulkan device (where Clipfall's layer decides whether to load),
+//! creates a Vulkan device (where the capture layer decides whether to load),
 //! then says Hello to the recorder over the socket a sandboxed layer would use.
 //!   flatpak run --command=/path/in/app/data/flatpak_probe APP_ID
 use std::os::fd::AsRawFd;

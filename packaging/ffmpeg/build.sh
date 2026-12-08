@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Build the LGPL-only FFmpeg that Clipfall's release bundles ship.
+# Build an LGPL-only FFmpeg for apps to bundle with the recorder.
 #   packaging/ffmpeg/build.sh            -> packaging/ffmpeg/out/{lib,bin}
 #
 # Licence: no --enable-gpl, no --enable-nonfree, so FFmpeg's configure

@@ -22,19 +22,34 @@ pub struct TokenFile {
 
 /// A directory of per-compositor token files.
 ///
-/// File names: `portal-token` for KWin and unknown desktops (the name
-/// Nanoleaf has always used), `portal-token-<name>` otherwise, where `<name>`
-/// is the quirk table's `token_name` (e.g. `portal-token-hyprland`). Keeping
-/// them apart means alternating Plasma and Hyprland logins never discard each
-/// other's permission.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// One file per compositor, keyed by the quirk table's `token_name`
+/// (`hyprland`, `kwin`, ... and `default` for desktops it doesn't know).
+/// Keeping them apart means alternating Plasma and Hyprland logins never
+/// discard each other's permission. File names are `portal-token-<key>`,
+/// unless the app names them itself ([`TokenStore::named`]: to keep the names
+/// its earlier versions used, say).
+#[derive(Clone, Debug)]
 pub struct TokenStore {
     dir: PathBuf,
+    name: fn(&str) -> String,
+}
+
+fn default_name(key: &str) -> String {
+    let key = if key.is_empty() { "default" } else { key };
+    format!("portal-token-{key}")
 }
 
 impl TokenStore {
     pub fn new(dir: impl Into<PathBuf>) -> Self {
-        Self { dir: dir.into() }
+        Self::named(dir, default_name)
+    }
+
+    /// A store whose file name for a compositor key is `name(key)`.
+    pub fn named(dir: impl Into<PathBuf>, name: fn(&str) -> String) -> Self {
+        Self {
+            dir: dir.into(),
+            name,
+        }
     }
 
     /// `$XDG_CONFIG_HOME/<app_dir>` (or `~/.config/<app_dir>`).
@@ -48,12 +63,8 @@ impl TokenStore {
 
     /// The token file for a compositor's `token_name` (from the quirks).
     pub fn file(&self, token_name: &str) -> TokenFile {
-        let name = match token_name {
-            "" | "kwin" | "default" => "portal-token".to_owned(),
-            other => format!("portal-token-{other}"),
-        };
         TokenFile {
-            path: self.dir.join(name),
+            path: self.dir.join((self.name)(token_name)),
         }
     }
 }
@@ -153,14 +164,16 @@ mod tests {
     use std::os::unix::fs::{PermissionsExt, symlink};
 
     #[test]
-    fn plasma_keeps_its_token_and_hyprland_has_its_own() {
+    fn one_file_per_compositor() {
         let store = TokenStore::new("/x");
-        assert_eq!(store.file("kwin").path(), Path::new("/x/portal-token"));
-        assert_eq!(store.file("default").path(), Path::new("/x/portal-token"));
+        assert_eq!(store.file("kwin").path(), Path::new("/x/portal-token-kwin"));
+        assert_eq!(store.file("").path(), Path::new("/x/portal-token-default"));
         assert_eq!(
             store.file("hyprland").path(),
             Path::new("/x/portal-token-hyprland")
         );
+        let own = TokenStore::named("/x", |k| format!("{k}.token"));
+        assert_eq!(own.file("kwin").path(), Path::new("/x/kwin.token"));
     }
 
     #[test]

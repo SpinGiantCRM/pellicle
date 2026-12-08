@@ -1,4 +1,4 @@
-//! Game frames from Clipfall's Vulkan capture layer.
+//! Game frames from the Vulkan capture layer and GL shim.
 //!
 //! A server thread owns the socket: it accepts one game at a time, answers
 //! its Hello with the encoder's requirements (or a Reject when the game runs
@@ -125,7 +125,7 @@ impl Server {
         let stop = Arc::new(AtomicBool::new(false));
         let st = stop.clone();
         let thread = std::thread::Builder::new()
-            .name("clipfall-game".into())
+            .name("pellicle-game".into())
             .spawn(move || serve(listeners, cfg, sink, st))?;
         Ok(Self {
             paths: bound,

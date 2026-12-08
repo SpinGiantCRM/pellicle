@@ -7,6 +7,23 @@ async fn main() -> anyhow::Result<()> {
     tracing_subscriber_init();
     let a: Vec<String> = std::env::args().collect();
     let cfg = pellicle_recorder::config::RecorderConfig {
+        app: pellicle_recorder::config::AppIdentity {
+            id: "pellicle-smoke".into(),
+            name: "pellicle smoke".into(),
+            ignore_audio_apps: Vec::new(),
+        },
+        native_monitors: "one".into(),
+        native_window: Vec::new(),
+        native_window_title: String::new(),
+        games_off: Vec::new(),
+        games_force: Vec::new(),
+        games_allow: Vec::new(),
+        fps: 60,
+        buffer_memory_mb: 0,
+        spill_dir: String::new(),
+        codec: "av1".into(),
+        profile: "balanced".into(),
+        encoder_advanced: Default::default(),
         buffer_secs: 60,
         audio_sources: {
             use pellicle_recorder::config::AudioSource;
@@ -25,7 +42,6 @@ async fn main() -> anyhow::Result<()> {
             .collect(),
         native_encoder: std::env::var("SMOKE_ENCODER").unwrap_or_else(|_| "auto".into()),
         native_device: std::env::var("SMOKE_DEVICE").unwrap_or_default(),
-        ..Default::default()
     };
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
     let rec =

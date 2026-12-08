@@ -16,12 +16,15 @@ pub enum Mode {
 }
 
 impl Mode {
-    /// The tone-mapping a swapchain needs, if it's HDR. `CLIPFALL_TEST_HDR=pq|scrgb`
+    /// The tone-mapping a swapchain needs, if it's HDR. `<ENV>_TEST_HDR=pq|scrgb`
     /// forces it (tests run it on SDR swapchains with known values).
     pub fn of(space: vk::ColorSpaceKHR) -> Option<Self> {
-        match std::env::var("CLIPFALL_TEST_HDR").as_deref() {
-            Ok("pq") => return Some(Self::Pq),
-            Ok("scrgb") => return Some(Self::ScRgb),
+        match pellicle_gamecap::brand::var_os("TEST_HDR")
+            .and_then(|v| v.into_string().ok())
+            .as_deref()
+        {
+            Some("pq") => return Some(Self::Pq),
+            Some("scrgb") => return Some(Self::ScRgb),
             _ => {}
         }
         match space {

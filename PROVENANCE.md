@@ -18,10 +18,9 @@ explicit rate control, lossless (#99)").
 | `crates/gamecap` | `crates/pellicle-gamecap` |
 | `crates/vklayer` | `crates/pellicle-vklayer` |
 | `crates/glcap` | `crates/pellicle-glcap` |
-| `packaging/linux/clipfall_capture.json.in` | `packaging/clipfall_capture.json.in` |
+| `packaging/linux/clipfall_capture.json.in` | `packaging/pellicle_capture.json.in` (now a template) |
 | `packaging/ffmpeg/`, `packaging/notices/` | same |
 | `scripts/update_anticheat_list.py` | rewritten in Rust: `crates/pellicle-gamecap/examples/update-anticheat.rs` |
-| `docs/architecture/ADR-002-native-recorder.md`, `docs/architecture/research/*`, `docs/perf/recorder.md` | `docs/history/clipfall/` |
 
 Changes made while copying:
 - `clipfall_core::CaptureConfig`, `AudioSource`, `VOICE_APPS` and
@@ -31,11 +30,12 @@ Changes made while copying:
   one. `RecorderConfig::audio_sources` holds the resolved tracks (what Clipfall's
   `CaptureConfig::sources()` returns).
 - `clipfall_gamecap` was renamed `pellicle_gamecap`.
-- Kept on purpose (compatibility contracts, see `docs/DESIGN.md`): the layer and
-  shim library names (`libclipfall_vklayer.so`, `libclipfall_glcap.so`,
-  `clipfall-gl`), `VK_LAYER_CLIPFALL_capture`, every `CLIPFALL_*`/`MOMENT_*`
-  variable, the `clipfall-app` socket and policy paths, protocol version 3, and the
-  PipeWire stream/thread names.
+- In 0.2 every Clipfall name and setting left pellicle: the layer, shim and
+  launcher are `pellicle_*`/`pellicle-gl`, their environment variables and folders
+  come from build-time branding (`pellicle_gamecap::brand`), the recorder's
+  PipeWire names from `RecorderConfig::app`, and Clipfall's quality names map to
+  pellicle's encoder profiles in Clipfall. Clipfall builds with its own branding,
+  so its installed names, variables and paths are unchanged.
 
 Clipfall's recorder changes were brought across until Clipfall master 038b5ad.
 Since then (December 2026) Clipfall depends on pellicle, its own copies of these
@@ -56,7 +56,6 @@ Source: [SpinGiantCRM/Nanoleaf-Screen-Mirror-for-KDE](https://github.com/SpinGia
 | PipeWire stream setup and buffer checks from `native/stream-probe/src/main.rs` | `crates/pellicle-capture/src/stream.rs`, merged with Clipfall's modifier fixation from `crates/recorder/src/capture.rs` |
 | `native/linux-gpu/src/timeline.rs`, `wait_producer` from `lib.rs` | `crates/pellicle-capture/src/sync.rs` (render node from the app; no `process::exit`) |
 | `native/stream-probe/src/compositor.rs`, `native/app/src/hyprland.rs` | `crates/pellicle-quirks/src/detect.rs`; the version gates became entries in `builtin.toml` |
-| `docs/{HYPRLAND_COMPATIBILITY,KWIN_6_8_COMPATIBILITY,STREAMING_ADOPTION,RUST_STREAM_VULKAN,DAMAGE_METADATA_AUDIT,CAPTURE_FRESHNESS,GPU_WAIT_BATCHING}.md` | `docs/history/nanoleaf/` |
 
 Nanoleaf's zone sampler (`gpu-probe`, `core::sampling`), the Vulkan DMA-BUF import
 and import cache in `linux-gpu` (a later `pellicle-gpu` crate may take the generic

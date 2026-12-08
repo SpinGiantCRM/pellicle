@@ -68,8 +68,10 @@ impl Gpu {
     /// Open the Vulkan device behind GL's `device_uuid` (and the same driver).
     pub fn open(device_uuid: [u8; 16], driver_uuid: [u8; 16]) -> Result<Self, String> {
         let entry = unsafe { ash::Entry::load() }.map_err(|e| format!("no Vulkan: {e}"))?;
+        let name = std::ffi::CString::new(format!("{}-gl", pellicle_gamecap::brand::NAME))
+            .unwrap_or_default();
         let app = vk::ApplicationInfo::default()
-            .application_name(c"clipfall-gl")
+            .application_name(&name)
             .api_version(vk::API_VERSION_1_1);
         let instance = unsafe {
             entry.create_instance(

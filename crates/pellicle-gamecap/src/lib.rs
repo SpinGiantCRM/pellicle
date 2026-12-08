@@ -1,4 +1,4 @@
-//! Wire protocol between Clipfall's Vulkan capture layer (inside a game) and
+//! Wire protocol between the Vulkan capture layer (inside a game) and
 //! the recorder (inside the daemon), over a `SOCK_SEQPACKET` Unix socket.
 //!
 //! Every message is one packet: a little-endian `u32` tag, then fixed fields
@@ -22,6 +22,7 @@ use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::path::PathBuf;
 
 pub mod anticheat;
+pub mod brand;
 pub mod policy;
 
 pub const VERSION: u32 = 3;
@@ -63,7 +64,7 @@ pub struct Hello {
     pub exe: String,
     /// `FLATPAK_ID` when the game runs in a Flatpak sandbox, else empty.
     pub flatpak_id: String,
-    /// The player forced capture for this launch (`CLIPFALL_CAPTURE=1`).
+    /// The player forced capture for this launch (`<ENV>_CAPTURE=1`).
     pub forced: bool,
 }
 
@@ -307,47 +308,41 @@ impl Msg {
 
 // ------------------------------------------------------------------ transport
 
-/// The socket the recorder listens on: `$CLIPFALL_RUNTIME_DIR/game.sock`
-/// (default `$XDG_RUNTIME_DIR/clipfall-app/game.sock`, as the daemon's paths).
-/// Inside a Flatpak, the one Clipfall puts in the app's data folder
-/// (`$XDG_DATA_HOME/clipfall-app/game.sock`), so the sandbox isn't widened.
+/// The socket the recorder listens on: `$<ENV>_RUNTIME_DIR/game.sock`
+/// (default `$XDG_RUNTIME_DIR/<DIR>/game.sock`; names from [`brand`]).
+/// Inside a Flatpak, the one in the app's data folder
+/// (`$XDG_DATA_HOME/<DIR>/game.sock`), so the sandbox isn't widened.
 pub fn socket_path() -> Option<PathBuf> {
     if std::env::var_os("FLATPAK_ID").is_some() {
         return std::env::var_os("XDG_DATA_HOME")
-            .map(|d| PathBuf::from(d).join("clipfall-app/game.sock"));
+            .map(|d| PathBuf::from(d).join(brand::DIR).join("game.sock"));
     }
-    let dir = std::env::var_os("CLIPFALL_RUNTIME_DIR")
-        .or_else(|| std::env::var_os("MOMENT_RUNTIME_DIR"))
+    let dir = brand::var_os("RUNTIME_DIR")
         .map(PathBuf::from)
         .or_else(|| {
-            std::env::var_os("XDG_RUNTIME_DIR").map(|d| PathBuf::from(d).join("clipfall-app"))
+            std::env::var_os("XDG_RUNTIME_DIR").map(|d| PathBuf::from(d).join(brand::DIR))
         })?;
     Some(dir.join("game.sock"))
 }
 
-/// A second socket in Clipfall's data folder, for games in Steam's container
+/// A second socket in the app's data folder, for games in Steam's container
 /// (pressure-vessel), which shares the home folder but not
-/// `$XDG_RUNTIME_DIR/clipfall-app`. Only for the user's own instance: none
-/// inside a Flatpak or when `CLIPFALL_*_DIR` names a test instance's
-/// folders, so a test recorder never takes the user's games.
+/// `$XDG_RUNTIME_DIR/<DIR>`. Only for the user's own instance: none inside a
+/// Flatpak or when `<ENV>_*_DIR` names a test instance's folders, so a test
+/// recorder never takes the user's games.
 pub fn shared_socket_path() -> Option<PathBuf> {
-    if [
-        "FLATPAK_ID",
-        "CLIPFALL_RUNTIME_DIR",
-        "CLIPFALL_DATA_DIR",
-        "CLIPFALL_CONFIG_DIR",
-        "MOMENT_RUNTIME_DIR",
-    ]
-    .iter()
-    .any(|k| std::env::var_os(k).is_some())
-    {
+    let moved = ["RUNTIME_DIR", "DATA_DIR", "CONFIG_DIR"]
+        .iter()
+        .flat_map(|s| brand::var_names(s))
+        .any(|k| std::env::var_os(k).is_some());
+    if moved || std::env::var_os("FLATPAK_ID").is_some() {
         return None;
     }
     let data = std::env::var_os("XDG_DATA_HOME")
         .filter(|d| !d.is_empty())
         .map(PathBuf::from)
         .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/share")))?;
-    Some(data.join("clipfall-app/game.sock"))
+    Some(data.join(brand::DIR).join("game.sock"))
 }
 
 /// Where a game tries to connect, in order.
@@ -587,7 +582,7 @@ mod tests {
 
     #[test]
     fn fds_travel_and_dead_peers_dont_signal() {
-        let dir = std::env::temp_dir().join(format!("clipfall-gamecap-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("pellicle-gamecap-{}", std::process::id()));
         let path = dir.join("game.sock");
         let l = listen(&path).unwrap();
         let c = connect(&path).unwrap();

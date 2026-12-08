@@ -714,7 +714,7 @@ mod tests {
     fn messages_round_trip() {
         round(Msg::Hello(Hello {
             version: VERSION,
-            app: "nanoleaf".into(),
+            app: "mirror".into(),
             demand: Demand::LatestOnRequest,
             cursor: Cursor::Hidden,
             output: "DP-1".into(),
@@ -726,7 +726,7 @@ mod tests {
         }));
         round(Msg::Hello(Hello {
             version: VERSION,
-            app: "clipfall".into(),
+            app: "recorder".into(),
             demand: Demand::MaxRate(60),
             cursor: Cursor::Embedded,
             output: String::new(),

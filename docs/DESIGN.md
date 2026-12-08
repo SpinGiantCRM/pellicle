@@ -2,16 +2,14 @@
 
 pellicle is a Linux capture and recording engine. It captures a screen, a window or a
 game once, and hands the frames to every app that wants them, as zero-copy GPU
-buffers. It grew out of two apps by the same author: Clipfall (replay clips) and the
-Nanoleaf screen mirror. Each had its own capture code, each solved the same
-compositor and driver problems separately, and when both ran, the compositor drew
-the screen twice.
+buffers. It grew out of two apps (a replay recorder and a screen mirror; see
+[PROVENANCE](../PROVENANCE.md)) that each had their own capture code, each solved the
+same compositor and driver problems separately, and, when both ran, made the
+compositor draw the screen twice.
 
-Status (2026-11-26): extraction done for Clipfall's recorder and Nanoleaf's portal
-and PipeWire capture; the quirk table and the broker exist and are tested without a
-compositor, and the recorder's screen capture runs on `pellicle-capture`. Not yet
-done: a live end-to-end run on a desktop, the recorder as a broker client,
-`pellicle-gpu`, the game-frame fast path and the extension layers. See [Roadmap](#roadmap).
+Status (0.2): the recorder, portal and PipeWire capture, quirk table and broker are
+in use. Not yet done: the recorder as a broker client, `pellicle-gpu`, the
+game-frame fast path and the extension layers. See [Roadmap](#roadmap).
 
 ## Goals
 
@@ -23,63 +21,70 @@ done: a live end-to-end run on a desktop, the recorder as a broker client,
    consumer won't use are never handed to it, so it never spends GPU time on them.
 4. **Friendly to extend.** App developers can add their own processing on their own
    copy without forking, and without rewriting it each time pellicle changes.
-5. **No regressions for existing users.** Paths, environment variables and wire
-   formats that installed Clipfall and Nanoleaf builds rely on keep working.
+5. **For any app.** pellicle holds no app's names or settings. Apps pass their
+   identity, folders and settings in, and brand the in-game libraries at build
+   time; names an app has shipped stay as they are.
 
 Non-goals for now: Windows/macOS, audio DSP, a plugin marketplace, running
 third-party code inside the shared broker.
 
 ## Crates
 
-| Crate | What it holds | Origin |
-| --- | --- | --- |
-| `pellicle-quirks` | Compositor/portal/driver detection and the quirk table (built-in data + user override file) | Nanoleaf `compositor.rs`, `hyprland.rs`; new table |
-| `pellicle-capture` | Portal ScreenCast session, restore tokens, PipeWire stream, format/modifier negotiation, buffer validation, DMA-BUF frame handles with sync info, output matching | Nanoleaf `portal.rs`, `permission.rs`, PipeWire setup in `main.rs`, `screens.rs`; Clipfall `lib.rs::portal`, `capture.rs` negotiation |
-| `pellicle-gpu` (planned) | Optional Vulkan (wgpu/ash) DMA-BUF import with an import cache | Nanoleaf `linux-gpu` (generic part). Sync (sync_file waits, DRM syncobj timelines) already lives in `pellicle-capture` |
-| `pellicle-gamecap` | Game-capture wire protocol, socket transport, anti-cheat list and capture policy | Clipfall `crates/gamecap` |
-| `pellicle-vklayer` | Implicit Vulkan layer (cdylib) | Clipfall `crates/vklayer` |
-| `pellicle-glcap` | OpenGL LD_PRELOAD shim + launcher | Clipfall `crates/glcap` |
-| `pellicle-recorder` | Encoders (NVENC via CUDA, VA-API), constant-rate frame grid, replay ring with disk spill, MKV mux, session writer, audio tracks, window capture, game ingest | Clipfall `crates/recorder` |
-| `pellicle-broker` | Shared-stream broker daemon and its client | new |
+| Crate | What it holds |
+| --- | --- |
+| `pellicle-quirks` | Compositor/portal/driver detection and the quirk table (built-in data + user override file) |
+| `pellicle-capture` | Portal ScreenCast session, restore tokens, PipeWire stream, format/modifier negotiation, buffer validation, DMA-BUF frame handles with sync info, output matching |
+| `pellicle-gpu` (planned) | Optional Vulkan (wgpu/ash) DMA-BUF import with an import cache. Sync (sync_file waits, DRM syncobj timelines) already lives in `pellicle-capture` |
+| `pellicle-gamecap` | Game-capture wire protocol, socket transport, anti-cheat list, capture policy and build-time branding |
+| `pellicle-vklayer` | Implicit Vulkan layer (cdylib) |
+| `pellicle-glcap` | OpenGL LD_PRELOAD shim + launcher |
+| `pellicle-recorder` | Encoders (NVENC via CUDA, VA-API), constant-rate frame grid, replay ring with disk spill, MKV mux, session writer, audio tracks, window capture, game ingest |
+| `pellicle-broker` | Shared-stream broker daemon and its client |
 
-Nanoleaf depends on `pellicle-capture` and `pellicle-broker` (later `pellicle-gpu`). Clipfall
-depends on `pellicle-recorder`, which builds on the rest. The zone sampler, colour
-policy and USB code stay in Nanoleaf; the daemon, HTTP API, library and policy UI
-stay in Clipfall. KWin ScreenShot2 stays in Nanoleaf (it is not a stream).
+A screen mirror depends on `pellicle-capture` and `pellicle-broker`; a recorder on
+`pellicle-recorder`, which builds on the rest. App logic (sampling, colour policy,
+device output, clip libraries, settings UIs) stays in the apps.
+
+## What apps supply
+
+pellicle ships no app names, folders or settings. Defaults exist only where
+correctness needs them (the quirk table, the encoder profiles' fallbacks).
+
+- **Recorder settings**: every field of `RecorderConfig`, including the encoder
+  profile (`quality`, `balanced`, `small`, `low_gpu`, `lossless`) and the app's
+  identity (`AppIdentity`: PipeWire node names, display name, its own processes'
+  audio to ignore). An app's own setting names map onto these in the app.
+- **Restore tokens**: the directory, always the app's (portal grants are bound to
+  the caller's identity), and optionally the file naming (`TokenStore::named`), so
+  an app keeps the names its earlier versions used.
+- **Game capture names**, fixed at build time because the layer and shim run inside
+  games: `PELLICLE_BRAND`, `PELLICLE_BRAND_DIR`, `PELLICLE_BRAND_ENV`,
+  `PELLICLE_BRAND_ENV_ALIASES` (see `pellicle_gamecap::brand`). The app sets them
+  for its whole build (recorder and layers alike), renames the built libraries at
+  install, and fills in `packaging/pellicle_capture.json.in` (layer name, library,
+  `<ENV>_CAPTURE_DISABLE`).
 
 ## Compatibility contracts
 
-These are relied on by installed builds and must not change by accident. The
-library takes an app **namespace** from the caller (directory names, env prefix,
-token paths); defaults reproduce today's values exactly.
+These are relied on by installed builds and must not change by accident:
 
-Clipfall (game capture):
-- Env: `CLIPFALL_CAPTURE=1`, `CLIPFALL_CAPTURE_DISABLE=1` (also the layer manifest's
-  `disable_environment`, and written into Steam launch options for anti-cheat
-  games), `CLIPFALL_LAYER_LOG`, `CLIPFALL_{RUNTIME,CONFIG,DATA}_DIR` and their
-  `MOMENT_*` predecessors.
-- Layer: `VK_LAYER_CLIPFALL_capture`, export
-  `clipfall_vkNegotiateLoaderLayerInterfaceVersion`, manifest
-  `io.github.spingiantcrm.Clipfall.capture{,-32}.json`, libraries
-  `libclipfall_vklayer{,32}.so`, `libclipfall_glcap{,32}.so`, `clipfall-gl`.
-- Sockets: `$XDG_RUNTIME_DIR/clipfall-app/game.sock`, the shared
-  `~/.local/share/clipfall-app/game.sock` (Steam pressure-vessel), and
-  `~/.var/app/<id>/data/clipfall-app/game.sock`. Test instances (`CLIPFALL_*_DIR`)
-  never bind the shared socket.
-- Policy file `game-capture` (`key value` lines). Protocol `VERSION = 3`.
-
-Nanoleaf (screen capture):
-- Restore tokens under `$XDG_CONFIG_HOME/nanoleaf-native-stream-probe/`
-  (`portal-token`, `portal-token-hyprland`), stored per compositor, single use.
-- Portal tokens are bound to the caller's app ID, so the token directory and app
-  identity always come from the consuming app.
-
-Both: restore tokens are single-use and rotate; never open the portal picker
-without a person present.
+- How a brand maps to names: `<ENV>_CAPTURE=1`, `<ENV>_CAPTURE_DISABLE=1` (also the
+  layer manifest's `disable_environment`), `<ENV>_LAYER_LOG`,
+  `<ENV>_{RUNTIME,CONFIG,DATA}_DIR` (aliases read after), the GL shim's
+  `lib<BRAND>_glcap{,32}.so`, and the export
+  `pellicle_vkNegotiateLoaderLayerInterfaceVersion`.
+- Sockets: `$XDG_RUNTIME_DIR/<DIR>/game.sock`, the shared
+  `~/.local/share/<DIR>/game.sock` (Steam pressure-vessel), and
+  `~/.var/app/<id>/data/<DIR>/game.sock`. Test instances (`<ENV>_*_DIR`) never bind
+  the shared socket.
+- Policy file `<config>/<DIR>/game-capture` (`key value` lines). Protocol
+  `VERSION = 3`.
+- Restore tokens are single-use and rotate, one file per compositor; never open the
+  portal picker without a person present.
 
 ## Engine invariants (carried over)
 
-From Clipfall:
+From the recorder:
 - Constant frame-rate grid; a cadence timer fills missed slots and leaves 3 slots
   for late frames (GStreamer's AV1 path plays by frame count). Saves declare the
   configured fps. Keyframes on shared whole seconds across monitors.
@@ -96,7 +101,7 @@ From Clipfall:
 - Screen offers carry `maxFramerate = fps`. Window capture is paced to fps with
   per-buffer damage.
 
-From Nanoleaf:
+From the screen mirror:
 - Modifier list comes from the importing device's one-plane BGRA modifiers; stride
   and offset are taken per dequeued buffer.
 - Drain to the newest buffer; reject CORRUPTED/GAP frames; DISCONT invalidates
@@ -185,9 +190,9 @@ once per monitor as soon as any stream exists, so sharing does not remove them.
 
 ### Game frames as a source (fast path)
 While a game is hooked by the Vulkan layer or GL shim, the engine already receives
-the game's own images. A consumer like Nanoleaf can subscribe to those instead of a
+the game's own images. A consumer like a screen mirror can subscribe to those instead of a
 screencast; with no screencast open, Hyprland keeps direct scanout and renders no
-copy. Strict gates (agreed with the Nanoleaf maintainers):
+copy. Strict gates:
 1. Colour: SDR swapchains are passed untouched with format and colour-space tags.
    HDR swapchains are passed raw with tags, or tone-mapped only once the tone map is
    certified against the compositor's SDR output. Untagged/unknown falls back.
@@ -202,7 +207,7 @@ copy. Strict gates (agreed with the Nanoleaf maintainers):
    never the full image, with the same demand policies.
 7. The layer's export slots are never held by a second consumer. The engine
    imports the game frame once, makes the small copy for other consumers from that
-   import, and releases the slot at once (agreed with the Clipfall maintainers).
+   import, and releases the slot at once.
 8. The game socket must be able to run without encoding, so a mirror gets game
    frames while no recording is running.
 9. Not covered, so the screencast stays the fallback: anti-cheat or switched-off
@@ -242,17 +247,16 @@ broker-side hooks.
 
 ## Roadmap
 
-1. **Extract** (done) — Clipfall's recorder crates and Nanoleaf's capture code, without
-   history (owner's choice); build, test and lint clean in one workspace. Clipfall
-   now records with pellicle-recorder; Nanoleaf's capture moves to pellicle-broker.
-2. **Decouple** — re-home Clipfall's config/event/audio types; make namespaces
-   caller-supplied; turn Nanoleaf's helper into library calls (no
-   `process::exit`, no app-crate dependency).
-3. **Unify screen capture** — one `pellicle-capture` stream used by both the recorder
-   and Nanoleaf (recorder done, awaiting its live tests); quirk table wired in.
+1. **Extract** (done) — the recorder and the screen capture code from the two apps
+   it came from, in one workspace.
+2. **Decouple** (done in 0.2) — no app names or settings in pellicle; identity,
+   folders, tokens and settings come from the app, the in-game libraries are
+   branded at build time.
+3. **Unify screen capture** — one `pellicle-capture` stream used by the recorder and
+   by mirrors; quirk table wired in.
 4. **Share** — broker + client with demand policies (done, awaiting a live run),
    then the game-frame fast path pilot.
 5. **Extend** — L0 overrides, then L1 hooks after a spike on GLES vs Vulkan, L2/L3.
 
-The apps switch over when their maintainers choose; pellicle publishes integration
-notes per release.
+Apps move to a new release when they choose; pellicle publishes integration notes
+per release.

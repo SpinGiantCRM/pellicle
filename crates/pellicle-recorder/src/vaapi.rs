@@ -81,10 +81,10 @@ pub struct ExportedPlane {
     pub plane: Plane,
 }
 
-/// VA-API encoders to try for a Clipfall codec setting, best match first.
+/// VA-API encoders to try for a codec, best match first.
 pub fn encoder_names(codec: &str) -> Vec<&'static str> {
     let first = match codec {
-        "hevc" | "h265" | "hevc_10bit" | "hevc_hdr" => "hevc_vaapi",
+        "hevc" | "h265" | "hevc_10bit" => "hevc_vaapi",
         "h264" => "h264_vaapi",
         _ => "av1_vaapi",
     };
@@ -97,13 +97,14 @@ pub fn encoder_names(codec: &str) -> Vec<&'static str> {
     v
 }
 
-/// Constant QP for a Clipfall quality setting, on the encoder's own scale.
-pub fn qp_for(encoder: &str, quality: &str) -> i32 {
-    let qp = match quality {
-        "ultra" => 18,
-        "very_high" => 22,
-        "high" => 26,
-        _ => 30,
+/// Constant QP for an encoder profile (see [`crate::config::PROFILES`]),
+/// on the encoder's own scale. VA-API has no presets or tools, so only the
+/// level differs.
+pub fn qp_for(encoder: &str, profile: &str) -> i32 {
+    let qp = match profile {
+        "quality" | "lossless" => 18,
+        "small" => 26,
+        _ => 22,
     };
     // AV1's quantiser index runs 0-255 rather than 0-51.
     if encoder.starts_with("av1") {
@@ -130,10 +131,10 @@ unsafe impl Send for VaapiEncoder {}
 
 impl VaapiEncoder {
     /// Open the first VA-API encoder for `codec` that the device supports.
-    pub fn new(node: &str, codec: &str, quality: &str, w: u32, h: u32, fps: u32) -> Result<Self> {
+    pub fn new(node: &str, codec: &str, profile: &str, w: u32, h: u32, fps: u32) -> Result<Self> {
         let mut errors = Vec::new();
         for name in encoder_names(codec) {
-            match Self::open(node, name, quality, w, h, fps) {
+            match Self::open(node, name, profile, w, h, fps) {
                 Ok(e) => return Ok(e),
                 Err(e) => errors.push(format!("{name}: {e:#}")),
             }
@@ -144,7 +145,7 @@ impl VaapiEncoder {
     fn open(
         node: &str,
         name: &'static str,
-        quality: &str,
+        profile: &str,
         w: u32,
         h: u32,
         fps: u32,
@@ -210,7 +211,7 @@ impl VaapiEncoder {
             (*ctx).gop_size = (fps * 10) as i32;
             (*ctx).max_b_frames = 0;
             (*ctx).flags |= ff::AV_CODEC_FLAG_GLOBAL_HEADER as i32;
-            (*ctx).global_quality = qp_for(name, quality);
+            (*ctx).global_quality = qp_for(name, profile);
             (*ctx).color_range = ff::AVColorRange::AVCOL_RANGE_MPEG;
             (*ctx).colorspace = ff::AVColorSpace::AVCOL_SPC_BT709;
             (*ctx).color_primaries = ff::AVColorPrimaries::AVCOL_PRI_BT709;
@@ -426,8 +427,9 @@ mod tests {
             encoder_names("h264"),
             ["h264_vaapi", "av1_vaapi", "hevc_vaapi"]
         );
-        assert_eq!(qp_for("hevc_vaapi", "high"), 26);
-        assert!(qp_for("av1_vaapi", "high") > 51);
+        assert_eq!(qp_for("hevc_vaapi", "small"), 26);
+        assert_eq!(qp_for("hevc_vaapi", "balanced"), 22);
+        assert!(qp_for("av1_vaapi", "small") > 51);
     }
 
     #[test]

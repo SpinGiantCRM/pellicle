@@ -10,10 +10,9 @@ shared by several paths, with almost nothing lost. That is the idea here. Today,
 each app that captures your screen makes the compositor draw its own copy of every
 frame; with pellicle, apps that want the same picture share one.
 
-> Status: 0.1, early. [Clipfall](https://github.com/SpinGiantCRM/Clipfall)
-> (replay clips) records with pellicle, and the
-> [Nanoleaf screen mirror](https://github.com/SpinGiantCRM/Nanoleaf-Screen-Mirror-for-KDE)
-> is moving its capture onto it. APIs can still change between minor versions.
+> Status: 0.2, early. In use by [Clipfall](https://github.com/SpinGiantCRM/Clipfall)
+> (replay clips) and the
+> [Nanoleaf screen mirror](https://github.com/SpinGiantCRM/Nanoleaf-Screen-Mirror-for-KDE). APIs can still change between minor versions.
 > See [the design](docs/DESIGN.md) and [where the code came from](PROVENANCE.md).
 
 ## Crates
@@ -58,9 +57,11 @@ tests never open the screen picker by themselves: give them a portal grant made 
 a person present. Tests that start gamescope must run without a terminal attached
 (`< /dev/null`, in the background), or job control stops them.
 
-pellicle ships no configuration: no quirk overrides, no pre-approved apps and no
-saved screen-sharing grants. Apps choose their own token folder, names and
-settings; users add overrides in `~/.config/pellicle/` if they want them.
+pellicle ships no configuration: no quirk overrides, no pre-approved apps, no
+saved screen-sharing grants and no app settings. Apps supply their own identity,
+token folder and every recorder setting, and brand the game-capture libraries
+with their own names at build time ([integration guide](docs/INTEGRATION.md)).
+Users add overrides in `~/.config/pellicle/` if they want them.
 
 ## Contributing and security
 

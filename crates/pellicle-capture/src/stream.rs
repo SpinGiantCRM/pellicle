@@ -2,7 +2,7 @@
 //!
 //! [`run`] connects to the session's node, negotiates format and modifiers,
 //! and hands each usable frame to a [`Sink`]. It owns the details both
-//! Clipfall and Nanoleaf learned the hard way:
+//! learned the hard way in production:
 //!
 //! - Modifier negotiation from the importer's list, with the consumer-side
 //!   fixation step PipeWire expects (offer several with `DONT_FIXATE`, then

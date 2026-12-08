@@ -11,12 +11,12 @@ repository.workspace = true
 # Only a cdylib: the launcher binary must never link the shim, which exports
 # `dlsym` and the GLX/EGL swap functions.
 [lib]
-name = "clipfall_glcap"
+name = "pellicle_glcap"
 crate-type = ["cdylib"]
 
 [[bin]]
-name = "clipfall-gl"
-path = "src/bin/clipfall-gl.rs"
+name = "pellicle-gl"
+path = "src/bin/pellicle-gl.rs"
 
 [dependencies]
 ash = { version = "0.38", default-features = false, features = ["std", "debug", "loaded"] }

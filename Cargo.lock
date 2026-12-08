@@ -800,7 +800,7 @@ checksum = "f38d5652c16fde515bb1ecef450ab0f6a219d619a7274976324d5e377f7dceba"
 
 [[package]]
 name = "pellicle-broker"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "libc",
@@ -813,7 +813,7 @@ dependencies = [
 
 [[package]]
 name = "pellicle-capture"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "libc",
@@ -827,7 +827,7 @@ dependencies = [
 
 [[package]]
 name = "pellicle-gamecap"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "libc",
  "serde_json",
@@ -835,7 +835,7 @@ dependencies = [
 
 [[package]]
 name = "pellicle-glcap"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "ash",
  "libc",
@@ -844,7 +844,7 @@ dependencies = [
 
 [[package]]
 name = "pellicle-quirks"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -854,7 +854,7 @@ dependencies = [
 
 [[package]]
 name = "pellicle-recorder"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "ash",
@@ -877,7 +877,7 @@ dependencies = [
 
 [[package]]
 name = "pellicle-vklayer"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "ash",
  "libc",

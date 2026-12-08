@@ -5,7 +5,7 @@
 //! replay ring that spills to disk, and writes MKV clips and sessions.
 //!
 //! [`NativeReplay`] is the controller apps drive; [`config::RecorderConfig`]
-//! says what to record. History: `docs/history/clipfall/`.
+//! says what to record.
 
 mod audio;
 mod backend;
@@ -170,29 +170,19 @@ fn token_path(token_file: &Path, multiple: bool) -> PathBuf {
     token_file.with_file_name(name)
 }
 
-/// The encoder priority this config asks for (`lossless`: reference
-/// captures for the encoder study).
-fn priority_of_cfg(cfg: &RecorderConfig) -> String {
-    if cfg.quality == "lossless" {
-        return "lossless".into();
-    }
-    encoder::priority_of(&cfg.priority, &cfg.quality).into()
-}
-
-/// NVENC settings to try, best first: the priority's list (then HEVC for
-/// GPUs without AV1), or exactly what was chosen by hand.
+/// NVENC settings to try, best first: the profile's list (then HEVC for
+/// GPUs without AV1), or exactly what was chosen by hand. Lossless is HEVC.
 fn nvenc_settings(cfg: &RecorderConfig) -> Vec<(String, encoder::Tuning)> {
-    let p = priority_of_cfg(cfg);
+    let p = cfg.profile.as_str();
     if p == "lossless" {
-        return vec![("hevc".into(), encoder::Tuning::for_quality("lossless"))];
+        return vec![("hevc".into(), encoder::Tuning::lossless())];
     }
     if let Some(t) = tuning_of(cfg) {
         return vec![(cfg.codec.clone(), t)];
     }
-    // "HEVC 10-bit" (and HDR, until HDR capture exists): 10-bit encodes of
-    // the 8-bit picture, where the GPU can.
-    let ten_bit = matches!(cfg.codec.as_str(), "hevc_10bit" | "hevc_hdr");
-    let mut v: Vec<(String, encoder::Tuning)> = encoder::tunings_for(&p, &cfg.codec)
+    // `hevc_10bit`: 10-bit encodes of the 8-bit picture, where the GPU can.
+    let ten_bit = cfg.codec == "hevc_10bit";
+    let mut v: Vec<(String, encoder::Tuning)> = encoder::tunings_for(p, &cfg.codec)
         .into_iter()
         .map(|t| (cfg.codec.clone(), t))
         .collect();
@@ -204,7 +194,7 @@ fn nvenc_settings(cfg: &RecorderConfig) -> Vec<(String, encoder::Tuning)> {
     }
     if encoder::encoder_name(&cfg.codec) == "av1_nvenc" {
         v.extend(
-            encoder::tunings_for(&p, "hevc")
+            encoder::tunings_for(p, "hevc")
                 .into_iter()
                 .map(|t| ("hevc".to_string(), t)),
         );
@@ -212,25 +202,14 @@ fn nvenc_settings(cfg: &RecorderConfig) -> Vec<(String, encoder::Tuning)> {
     v
 }
 
-/// VA-API's quality level for the priority (it has no presets or tools).
-fn vaapi_quality(cfg: &RecorderConfig) -> String {
-    match priority_of_cfg(cfg).as_str() {
-        "quality" => "ultra",
-        "small" => "high",
-        "lossless" => "ultra",
-        _ => "very_high",
-    }
-    .into()
-}
-
-/// NVENC settings: the quality's, with any chosen by hand on top (`None`
+/// NVENC settings: the profile's, with any chosen by hand on top (`None`
 /// when nothing was chosen).
 fn tuning_of(cfg: &RecorderConfig) -> Option<encoder::Tuning> {
     let a = &cfg.encoder_advanced;
     if *a == Default::default() {
         return None;
     }
-    let mut t = encoder::tunings_for(&priority_of_cfg(cfg), &cfg.codec).remove(0);
+    let mut t = encoder::tunings_for(&cfg.profile, &cfg.codec).remove(0);
     if !a.preset.is_empty() {
         t.preset = a.preset.clone();
     }
@@ -273,7 +252,7 @@ pub fn policy_of(cfg: &RecorderConfig) -> pellicle_gamecap::policy::Local {
 impl NativeReplay {
     /// Start capturing. Screen mode: the first start (or a revoked grant)
     /// shows the desktop's screen picker; later starts reuse the saved grant.
-    /// Game mode: no picker; frames come from Clipfall's Vulkan layer in games.
+    /// Game mode: no picker; frames come from the Vulkan layer or GL shim in games.
     pub async fn start(
         cfg: &RecorderConfig,
         token_file: &Path,
@@ -295,6 +274,16 @@ impl NativeReplay {
         events: mpsc::UnboundedSender<RecorderEvent>,
         carry: Option<Carry>,
     ) -> Result<Self> {
+        anyhow::ensure!(
+            config::PROFILES.contains(&cfg.profile.as_str()),
+            "unknown encoder profile {:?} (one of {:?})",
+            cfg.profile,
+            config::PROFILES
+        );
+        anyhow::ensure!(
+            !cfg.app.id.is_empty() && !cfg.app.name.is_empty(),
+            "the app's id and name are required"
+        );
         std::fs::create_dir_all(output_dir)?;
         // Window mode needs the compositor's window capture; without it,
         // record the monitor instead.
@@ -392,7 +381,8 @@ impl NativeReplay {
         let (stop_tx, stop_rx) = pipewire::channel::channel::<()>();
         let settings = Settings {
             codec: cfg.codec.clone(),
-            quality: vaapi_quality(cfg),
+            profile: cfg.profile.clone(),
+            app: cfg.app.clone(),
             fps: cfg.fps.max(1),
             audio_sources: cfg.sources(),
             game_mode: cfg.native_source != "screen",
@@ -407,7 +397,7 @@ impl NativeReplay {
             clock,
             carry_slot,
             tuning: Some(nvenc_settings(cfg)),
-            gop_us: encoder::gop_us(&priority_of_cfg(cfg)),
+            gop_us: encoder::gop_us(&cfg.profile),
         };
         let sh = shared.clone();
         let ev = events.clone();
@@ -419,7 +409,7 @@ impl NativeReplay {
             None => (None, None),
         };
         let thread = std::thread::Builder::new()
-            .name("clipfall-recorder".into())
+            .name("pellicle-rec".into())
             .spawn(move || {
                 match stream {
                     Some((fd, nodes)) => capture::run(fd, nodes, settings, sh.clone(), stop_rx),
@@ -500,7 +490,7 @@ impl NativeReplay {
         let events = self.events.clone();
         let fps = self.fps;
         std::thread::Builder::new()
-            .name("clipfall-save".into())
+            .name("pellicle-save".into())
             .spawn(
                 move || match mux::write_mkv_at(&path, &video, &audio, &packets, Some(fps)) {
                     Ok(()) => {
@@ -528,7 +518,7 @@ impl NativeReplay {
         let events = self.events.clone();
         let fps = self.fps;
         let handle = std::thread::Builder::new()
-            .name("clipfall-session".into())
+            .name("pellicle-session".into())
             .spawn(move || session_thread(rx, shared, dir, fps, events))?;
         self.shared.ring.lock().expect("ring").set_tap(Some(tx));
         *slot = Some(handle);

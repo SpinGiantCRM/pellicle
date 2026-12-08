@@ -541,7 +541,7 @@ fn vk_export_through_each_encoder() {
             eprintln!("{name}: no EGL device, skipped");
             continue;
         };
-        let mut be = match backend::open(&choice, "hevc", "ultra", 30) {
+        let mut be = match backend::open(&choice, "hevc", "quality", 30) {
             Ok(b) => b,
             Err(e) => {
                 eprintln!("{name}: no encoder ({e:#}), skipped");
