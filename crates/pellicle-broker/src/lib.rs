@@ -26,7 +26,7 @@ pub use proto::{Cursor, Demand};
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
-use pellicle_capture::{portal, quirks, stream, tokens::TokenStore};
+use pellicle_capture::{outputs, portal, quirks, stream, tokens::TokenStore};
 
 /// How an app's own stream is opened when no broker can share one.
 #[derive(Clone, Debug)]
@@ -93,7 +93,10 @@ pub const UPGRADE_EVERY: Duration = Duration::from_secs(10);
 /// - on its own stream, the app checks every [`UPGRADE_EVERY`] whether it can
 ///   share (a broker started later, or the user approved) and switches;
 /// - if the shared stream ends (broker stopped, permission revoked), the app
-///   carries on with its own stream.
+///   carries on with its own stream;
+/// - the own stream must show one whole monitor, [`Request::output`] when it
+///   names one; otherwise `open` fails and forgets the saved permission, so
+///   the next start asks again.
 ///
 /// Each switch is reported to `on_route` and to the sink as
 /// [`stream::Invalidate::Paused`]. `keep_going` runs at least every 100 ms;
@@ -168,7 +171,7 @@ fn own_stream<S: stream::Sink + 'static>(
         );
     }
     let (session, remote) = portal::Session::open(&portal::Options {
-        token: Some(token),
+        token: Some(token.clone()),
         cursor: match request.cursor {
             Cursor::Hidden => quirks::CursorMode::Hidden,
             Cursor::Embedded => quirks::CursorMode::Embedded,
@@ -176,6 +179,16 @@ fn own_stream<S: stream::Sink + 'static>(
         },
         handle_prefix: own.handle_prefix.clone(),
     })?;
+    // The grant must show one whole monitor (the requested one, if named).
+    // A grant for anything else can never satisfy this request, so it is
+    // forgotten: the next start asks again instead of reusing it.
+    if let Err(e) = outputs::outputs()
+        .and_then(|outs| outputs::match_stream(q.output_match, &outs, &session, &request.output))
+    {
+        drop(session);
+        token.invalidate()?;
+        return Err(e.context("the saved screen-sharing permission is for another source"));
+    }
     let config = stream::Config {
         name: request.app.clone(),
         max_fps: request.max_fps,

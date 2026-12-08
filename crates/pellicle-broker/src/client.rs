@@ -20,7 +20,8 @@ pub struct Request {
     pub app: String,
     pub demand: Demand,
     pub cursor: Cursor,
-    /// Connector name to require (e.g. `DP-1`), or empty for any.
+    /// Connector name to require (e.g. `DP-1`), or empty for any single
+    /// monitor.
     pub output: String,
     /// Highest rate this app can use.
     pub max_fps: u32,
@@ -61,6 +62,10 @@ pub struct Connection {
     /// Other apps were already sharing the stream.
     pub sharing: bool,
     pending: Vec<(Msg, Vec<OwnedFd>)>,
+    /// How long [`run`] waits for the broker before calling `keep_going`
+    /// again: one frame at the app's `max_fps` (at most 100 ms), as an own
+    /// stream does, so pulls and the app's own timers keep its pace.
+    tick: Duration,
 }
 
 /// Connect and wait for approval, up to `wait`. With `ask`, an app the user
@@ -125,6 +130,7 @@ fn hello(
                     fd,
                     sharing,
                     pending,
+                    tick: tick(request.max_fps),
                 });
             }
             Ok(Received::Msg(Msg::Reject { reason }, _))
@@ -139,6 +145,12 @@ fn hello(
             Err(e) => return Err(ConnectError::Protocol(e.to_string())),
         }
     }
+}
+
+/// One frame at `max_fps`, at most 100 ms (the same pace as
+/// [`pellicle_capture::stream::run`]).
+fn tick(max_fps: u32) -> Duration {
+    Duration::from_secs_f64(1.0 / max_fps.max(1) as f64).min(Duration::from_millis(100))
 }
 
 fn readable(fd: &OwnedFd, timeout: Duration) -> bool {
@@ -205,14 +217,16 @@ fn feed<S: stream::Sink>(
     sink: &mut S,
     mut keep_going: impl FnMut(&mut S, &mut Control) -> bool,
 ) -> Result<()> {
-    let Connection { fd, pending, .. } = connection;
+    let Connection {
+        fd, pending, tick, ..
+    } = connection;
     let mut info: Option<FormatInfo> = None;
     let mut slots: HashMap<u32, Slot> = HashMap::new();
     let no_hold = std::cell::Cell::new(false);
     let mut control = Control::default();
     let mut queue = pending;
     loop {
-        if queue.is_empty() && readable(&fd, Duration::from_millis(100)) {
+        if queue.is_empty() && readable(&fd, tick) {
             loop {
                 match proto::recv(fd.as_raw_fd()) {
                     Ok(Received::Msg(m, fds)) => queue.push((m, fds)),
@@ -318,5 +332,18 @@ fn feed<S: stream::Sink>(
         if control.take_pull() {
             let _ = proto::send(fd.as_raw_fd(), &Msg::Pull, &[]);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn waits_one_frame_at_most_100_ms() {
+        assert_eq!(tick(50), Duration::from_millis(20));
+        assert_eq!(tick(1), Duration::from_millis(100));
+        assert_eq!(tick(0), Duration::from_millis(100));
+        assert_eq!(tick(1000), Duration::from_millis(1));
     }
 }

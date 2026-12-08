@@ -73,6 +73,9 @@ pellicle_broker::open(&request, &own, sink, |route| log(route), |sink, control| 
   stream; otherwise (no broker, declined, different monitor or cursor, can't
   import the modifier) the app opens its own stream, as today. `on_route` says
   which and why.
+- The own stream must show one whole monitor (`output` when it names one,
+  matched the way the quirks say); otherwise `open` fails and forgets the saved
+  permission so the next start asks again (Nanoleaf's rule).
 - The same `Sink` serves both routes. Shared frames are released as soon as
   `Sink::frame` returns.
 - Demand: `Every` gets each frame (it misses frames while it still holds two);
