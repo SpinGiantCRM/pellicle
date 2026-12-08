@@ -107,3 +107,10 @@ options keep working; packaging copies `libclipfall_vklayer.so`,
 
 Until Clipfall switches, recorder changes keep landing in Clipfall;
 `scripts/sync-from-clipfall.sh` brings them across.
+
+pellicle's recorder now differs from Clipfall's: NVENC takes NV12 from a CUDA
+kernel (`cuda/nv12.cu`, BT.709 limited, the VA-API shader's maths) instead of
+BGRA, which cuts the encoder's VRAM at 4K with lookahead 8 from 811 MiB to
+about 577 MiB. A sync touching `encoder.rs`, `backend.rs` or `cuda.rs` needs a
+hand merge; switching Clipfall over to pellicle-recorder ends the syncs.
+Measure with `cargo test -p pellicle-recorder --release vram_probe -- --ignored --nocapture`.

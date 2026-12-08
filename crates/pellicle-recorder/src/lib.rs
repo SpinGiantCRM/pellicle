@@ -23,6 +23,8 @@ pub mod spill;
 mod vaapi;
 #[cfg(test)]
 mod vkprobe;
+#[cfg(test)]
+mod vram_probe;
 pub mod window;
 
 use std::os::fd::OwnedFd;

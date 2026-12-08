@@ -250,6 +250,9 @@ pub struct Encoder {
     frame: *mut ff::AVFrame,
     pkt: *mut ff::AVPacket,
     pub cuda_ctx: CUcontext,
+    /// The NV12 kernel when surfaces are NV12; `None`: BGRA surfaces
+    /// (NVENC converts), when the kernel can't load on this driver.
+    nv12: Option<crate::cuda::Nv12>,
 }
 
 impl Encoder {
@@ -271,14 +274,30 @@ impl Encoder {
             // AVCUDADeviceContext starts with `CUcontext cuda_ctx`.
             let cuda_ctx = *((*devctx).hwctx as *mut CUcontext);
 
+            // NV12 surfaces: lookahead keeps up to ~14 of them, and at 4K
+            // NV12 is 12 MB against BGRA's 33 MB (811 -> 577 MiB in all).
+            let nv12 = crate::cuda::Cuda::get().ok().and_then(|cu| {
+                (cu.ctx_push)(cuda_ctx);
+                let k = crate::cuda::Nv12::load(cu);
+                let mut o = ptr::null_mut();
+                (cu.ctx_pop)(&mut o);
+                k.map_err(|e| tracing::info!("native recorder: BGRA input to NVENC ({e:#})"))
+                    .ok()
+            });
+
             let mut frames = ff::av_hwframe_ctx_alloc(device);
             let fc = (*frames).data as *mut ff::AVHWFramesContext;
             (*fc).format = ff::AVPixelFormat::AV_PIX_FMT_CUDA;
-            (*fc).sw_format = ff::AVPixelFormat::AV_PIX_FMT_BGR0;
+            (*fc).sw_format = if nv12.is_some() {
+                ff::AVPixelFormat::AV_PIX_FMT_NV12
+            } else {
+                ff::AVPixelFormat::AV_PIX_FMT_BGR0
+            };
             (*fc).width = w as i32;
             (*fc).height = h as i32;
             if let Err(e) = check(ff::av_hwframe_ctx_init(frames), "CUDA frames") {
                 ff::av_buffer_unref(&mut frames);
+                unload_nv12(nv12, cuda_ctx);
                 ff::av_buffer_unref(&mut device);
                 return Err(e);
             }
@@ -287,6 +306,7 @@ impl Encoder {
             let c = ff::avcodec_find_encoder_by_name(name.as_ptr());
             if c.is_null() {
                 ff::av_buffer_unref(&mut frames);
+                unload_nv12(nv12, cuda_ctx);
                 ff::av_buffer_unref(&mut device);
                 bail!("FFmpeg has no {}", encoder_name(codec));
             }
@@ -329,6 +349,7 @@ impl Encoder {
                 frame: ff::av_frame_alloc(),
                 pkt: ff::av_packet_alloc(),
                 cuda_ctx,
+                nv12,
             };
             check(r, "open encoder")?;
             let _ = &mut enc;
@@ -347,7 +368,36 @@ impl Encoder {
         }
     }
 
-    /// A pooled CUDA frame to copy the next picture into: (device pointer, pitch).
+    /// Whether pictures go in through [`Self::convert_next`] (NV12 surfaces)
+    /// rather than a copy into [`Self::next_surface`] (BGRA surfaces).
+    pub fn takes_nv12(&self) -> bool {
+        self.nv12.is_some()
+    }
+
+    /// Convert a BGRA texture (w x h) into the next pooled NV12 frame
+    /// (CUDA context current); then [`Self::submit`].
+    pub fn convert_next(&mut self, src: crate::cuda::CUtexObject, size: (u32, u32)) -> Result<()> {
+        let cu = crate::cuda::Cuda::get()?;
+        unsafe {
+            ff::av_frame_unref(self.frame);
+            check(
+                ff::av_hwframe_get_buffer(self.frames, self.frame, 0),
+                "frame buffer",
+            )?;
+            let f = &*self.frame;
+            self.nv12.as_ref().expect("NV12 surfaces").convert(
+                cu,
+                src,
+                size,
+                f.data[0] as u64,
+                f.linesize[0] as usize,
+                f.data[1] as u64,
+                f.linesize[1] as usize,
+            )
+        }
+    }
+
+    /// A pooled BGRA CUDA frame to copy the next picture into: (device pointer, pitch).
     pub fn next_surface(&mut self) -> Result<(u64, usize)> {
         unsafe {
             ff::av_frame_unref(self.frame);
@@ -437,8 +487,22 @@ impl Drop for Encoder {
             ff::av_packet_free(&mut self.pkt);
             ff::avcodec_free_context(&mut self.ctx);
             ff::av_buffer_unref(&mut self.frames);
+            unload_nv12(self.nv12.take(), self.cuda_ctx);
             ff::av_buffer_unref(&mut self.device);
         }
+    }
+}
+
+/// Unload the NV12 kernel while its context (held by the device) lives.
+fn unload_nv12(k: Option<crate::cuda::Nv12>, ctx: CUcontext) {
+    let (Some(k), Ok(cu)) = (k, crate::cuda::Cuda::get()) else {
+        return;
+    };
+    unsafe {
+        (cu.ctx_push)(ctx);
+        k.unload(cu);
+        let mut o = ptr::null_mut();
+        (cu.ctx_pop)(&mut o);
     }
 }
 

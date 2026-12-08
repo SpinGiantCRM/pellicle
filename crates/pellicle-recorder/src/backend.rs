@@ -180,6 +180,7 @@ pub fn open_tuned(
             enc: None,
             cache: HashMap::new(),
             opaque: HashMap::new(),
+            scratch: None,
             codec: codec.into(),
             tunings: tunings.map(|t| t.to_vec()).unwrap_or_else(|| {
                 vec![(
@@ -203,12 +204,26 @@ fn encoder_name_of(codec: &str) -> &'static str {
 struct CudaCached {
     image: *mut c_void,
     res: cuda::CUgraphicsResource,
+    /// NV12 path: a texture over the mapped frame, with the frame pointer
+    /// it was made for (0: none yet).
+    tex: (u64, cuda::CUtexObject),
 }
 
 struct Opaque {
     mem: cuda::CUexternalMemory,
     mip: cuda::CUmipmappedArray,
     array: cuda::CUarray,
+    /// NV12 path: a texture over `array` (0: none yet).
+    tex: cuda::CUtexObject,
+}
+
+/// NV12 path: pitched BGRA device memory for pictures that arrive in host
+/// memory (or in a layout a texture can't read directly), with its texture.
+struct Scratch {
+    ptr: cuda::CUdeviceptr,
+    pitch: usize,
+    size: (u32, u32),
+    tex: cuda::CUtexObject,
 }
 
 struct Nvenc {
@@ -220,6 +235,7 @@ struct Nvenc {
     enc: Option<Encoder>,
     cache: HashMap<i32, CudaCached>,
     opaque: HashMap<u64, Opaque>,
+    scratch: Option<Scratch>,
     codec: String,
     /// (codec, settings) to try in order when opening the encoder.
     tunings: Vec<(String, crate::encoder::Tuning)>,
@@ -229,6 +245,9 @@ struct Nvenc {
 }
 
 impl Nvenc {
+    /// Put the picture into the encoder's next surface and encode it (CUDA
+    /// context current). NV12 surfaces: the NV12 kernel reads the source
+    /// through a texture. BGRA surfaces: a straight copy.
     fn copy_and_submit(
         &mut self,
         f: &Frame,
@@ -236,85 +255,204 @@ impl Nvenc {
         keyframe: bool,
         out: &mut dyn FnMut(Packet),
     ) -> Result<()> {
-        let planes = match f.pixels {
-            Pixels::DmaBuf(p) => p,
+        let nv12 = self.enc.as_ref().expect("encoder").takes_nv12();
+        let cu = self.cu;
+        // The source, as a CUDA array or pitched device memory.
+        let src = match f.pixels {
             Pixels::Opaque { key, fd, size } => {
                 if !self.opaque.contains_key(&key) {
                     let o = self.import_opaque(fd, size, f.size)?;
                     self.opaque.insert(key, o);
                 }
-                let array = self.opaque[&key].array;
-                let enc = self.enc.as_mut().expect("encoder");
-                let (dst, pitch) = enc.next_surface()?;
-                let c = cuda::CUDA_MEMCPY2D {
-                    srcMemoryType: cuda::MEM_ARRAY,
-                    srcArray: array as usize,
-                    dstMemoryType: cuda::MEM_DEVICE,
-                    dstDevice: dst,
-                    dstPitch: pitch,
-                    WidthInBytes: f.size.0 as usize * 4,
-                    Height: f.size.1 as usize,
-                    ..Default::default()
-                };
-                unsafe { cuda::check((self.cu.memcpy2d)(&c), "copy")? };
-                return enc.submit(pts_us, keyframe, &mut |p| out(p));
+                let o = self.opaque.get_mut(&key).expect("imported");
+                if nv12 {
+                    if o.tex == 0 {
+                        o.tex = cuda::array_texture(cu, o.array)?;
+                    }
+                    let tex = o.tex;
+                    let enc = self.enc.as_mut().expect("encoder");
+                    enc.convert_next(tex, f.size)?;
+                    return enc.submit(pts_us, keyframe, &mut |p| out(p));
+                }
+                Src::Array(o.array)
             }
             Pixels::Shm { data, stride } => {
-                let enc = self.enc.as_mut().expect("encoder");
-                let (dst, pitch) = enc.next_surface()?;
-                let c = cuda::CUDA_MEMCPY2D {
-                    srcMemoryType: cuda::MEM_HOST,
-                    srcHost: data.as_ptr() as usize,
-                    srcPitch: stride as usize,
-                    dstMemoryType: cuda::MEM_DEVICE,
-                    dstDevice: dst,
-                    dstPitch: pitch,
-                    WidthInBytes: f.size.0 as usize * 4,
-                    Height: f.size.1 as usize,
-                    ..Default::default()
+                if nv12 {
+                    let s = self.scratch(f.size)?;
+                    let (ptr, pitch, tex) = (s.ptr, s.pitch, s.tex);
+                    let c = cuda::CUDA_MEMCPY2D {
+                        srcMemoryType: cuda::MEM_HOST,
+                        srcHost: data.as_ptr() as usize,
+                        srcPitch: stride as usize,
+                        dstMemoryType: cuda::MEM_DEVICE,
+                        dstDevice: ptr,
+                        dstPitch: pitch,
+                        WidthInBytes: f.size.0 as usize * 4,
+                        Height: f.size.1 as usize,
+                        ..Default::default()
+                    };
+                    unsafe { cuda::check((cu.memcpy2d)(&c), "upload")? };
+                    let enc = self.enc.as_mut().expect("encoder");
+                    enc.convert_next(tex, f.size)?;
+                    return enc.submit(pts_us, keyframe, &mut |p| out(p));
+                }
+                Src::Host(data.as_ptr() as usize, stride as usize)
+            }
+            Pixels::DmaBuf(planes) => {
+                let key = planes[0].fd;
+                if !self.cache.contains_key(&key) {
+                    let image = self
+                        .egl
+                        .import(f.size.0, f.size.1, f.fourcc, f.modifier, planes)?;
+                    let mut res = std::ptr::null_mut();
+                    let r = unsafe { (cu.egl_register)(&mut res, image, 1) };
+                    if r != 0 {
+                        self.egl.destroy(image);
+                        cuda::check(r, "register EGL image")?;
+                    }
+                    self.cache.insert(
+                        key,
+                        CudaCached {
+                            image,
+                            res,
+                            tex: (0, 0),
+                        },
+                    );
+                }
+                crate::capture::wait_for_writers(key);
+                let res = self.cache[&key].res;
+                let mut cf: cuda::CUeglFrame = unsafe { std::mem::zeroed() };
+                unsafe { cuda::check((cu.egl_frame)(&mut cf, res, 0, 0), "EGL frame")? };
+                let src = if cf.frame_type == 0 {
+                    Src::Array(cf.frame[0])
+                } else {
+                    Src::Device(cf.frame[0] as u64, cf.pitch as usize)
                 };
-                unsafe { cuda::check((self.cu.memcpy2d)(&c), "copy")? };
-                return enc.submit(pts_us, keyframe, &mut |p| out(p));
+                if nv12 {
+                    let at = cf.frame[0] as u64;
+                    let c = self.cache.get_mut(&key).expect("cached");
+                    if c.tex.0 != at {
+                        if c.tex.1 != 0 {
+                            unsafe { (cu.tex_destroy)(c.tex.1) };
+                        }
+                        c.tex = (0, 0);
+                        let t = match src {
+                            Src::Array(a) => Some(cuda::array_texture(cu, a)?),
+                            // A pitched texture needs an aligned base and pitch;
+                            // otherwise the picture goes through the scratch copy.
+                            Src::Device(p, pitch) => {
+                                cuda::pitch_texture(cu, p, f.size.0, f.size.1, pitch).ok()
+                            }
+                            Src::Host(..) => None,
+                        };
+                        if let Some(t) = t {
+                            c.tex = (at, t);
+                        }
+                    }
+                    let tex = c.tex.1;
+                    let tex = if tex != 0 {
+                        tex
+                    } else {
+                        let s = self.scratch(f.size)?;
+                        let (ptr, pitch, tex) = (s.ptr, s.pitch, s.tex);
+                        copy(cu, &src, ptr, pitch, f.size)?;
+                        tex
+                    };
+                    let enc = self.enc.as_mut().expect("encoder");
+                    enc.convert_next(tex, f.size)?;
+                    return enc.submit(pts_us, keyframe, &mut |p| out(p));
+                }
+                src
             }
         };
-        let key = planes[0].fd;
-        if !self.cache.contains_key(&key) {
-            let image = self
-                .egl
-                .import(f.size.0, f.size.1, f.fourcc, f.modifier, planes)?;
-            let mut res = std::ptr::null_mut();
-            let r = unsafe { (self.cu.egl_register)(&mut res, image, 1) };
-            if r != 0 {
-                self.egl.destroy(image);
-                cuda::check(r, "register EGL image")?;
-            }
-            self.cache.insert(key, CudaCached { image, res });
-        }
-        crate::capture::wait_for_writers(key);
-        let res = self.cache[&key].res;
         let enc = self.enc.as_mut().expect("encoder");
         let (dst, pitch) = enc.next_surface()?;
-        let mut cf: cuda::CUeglFrame = unsafe { std::mem::zeroed() };
-        unsafe { cuda::check((self.cu.egl_frame)(&mut cf, res, 0, 0), "EGL frame")? };
-        let mut c = cuda::CUDA_MEMCPY2D {
-            dstMemoryType: cuda::MEM_DEVICE,
-            dstDevice: dst,
-            dstPitch: pitch,
-            WidthInBytes: f.size.0 as usize * 4,
-            Height: f.size.1 as usize,
-            ..Default::default()
-        };
-        if cf.frame_type == 0 {
-            c.srcMemoryType = cuda::MEM_ARRAY;
-            c.srcArray = cf.frame[0] as usize;
-        } else {
-            c.srcMemoryType = cuda::MEM_DEVICE;
-            c.srcDevice = cf.frame[0] as u64;
-            c.srcPitch = cf.pitch as usize;
-        }
-        unsafe { cuda::check((self.cu.memcpy2d)(&c), "copy")? };
+        copy(cu, &src, dst, pitch, f.size)?;
         enc.submit(pts_us, keyframe, &mut |p| out(p))
     }
+
+    /// The scratch buffer for `size`, (re)allocated as needed (context current).
+    fn scratch(&mut self, size: (u32, u32)) -> Result<&Scratch> {
+        if self.scratch.as_ref().is_some_and(|s| s.size != size) {
+            self.free_scratch();
+        }
+        if self.scratch.is_none() {
+            let cu = self.cu;
+            let (mut ptr, mut pitch) = (0, 0);
+            cuda::check(
+                unsafe {
+                    (cu.mem_alloc_pitch)(
+                        &mut ptr,
+                        &mut pitch,
+                        size.0 as usize * 4,
+                        size.1 as usize,
+                        16,
+                    )
+                },
+                "scratch buffer",
+            )?;
+            let tex = match cuda::pitch_texture(cu, ptr, size.0, size.1, pitch) {
+                Ok(t) => t,
+                Err(e) => {
+                    unsafe { (cu.mem_free)(ptr) };
+                    return Err(e);
+                }
+            };
+            self.scratch = Some(Scratch {
+                ptr,
+                pitch,
+                size,
+                tex,
+            });
+        }
+        Ok(self.scratch.as_ref().expect("allocated"))
+    }
+
+    /// Free the scratch buffer (context current).
+    fn free_scratch(&mut self) {
+        if let Some(s) = self.scratch.take() {
+            unsafe {
+                (self.cu.tex_destroy)(s.tex);
+                (self.cu.mem_free)(s.ptr);
+            }
+        }
+    }
+}
+
+/// Where a picture's BGRA pixels are.
+enum Src {
+    Array(*mut c_void),
+    Device(u64, usize),
+    Host(usize, usize),
+}
+
+/// Copy a BGRA picture into pitched device memory.
+fn copy(cu: &cuda::Cuda, src: &Src, dst: u64, dst_pitch: usize, (w, h): (u32, u32)) -> Result<()> {
+    let mut c = cuda::CUDA_MEMCPY2D {
+        dstMemoryType: cuda::MEM_DEVICE,
+        dstDevice: dst,
+        dstPitch: dst_pitch,
+        WidthInBytes: w as usize * 4,
+        Height: h as usize,
+        ..Default::default()
+    };
+    match *src {
+        Src::Array(a) => {
+            c.srcMemoryType = cuda::MEM_ARRAY;
+            c.srcArray = a as usize;
+        }
+        Src::Device(p, pitch) => {
+            c.srcMemoryType = cuda::MEM_DEVICE;
+            c.srcDevice = p;
+            c.srcPitch = pitch;
+        }
+        Src::Host(p, pitch) => {
+            c.srcMemoryType = cuda::MEM_HOST;
+            c.srcHost = p;
+            c.srcPitch = pitch;
+        }
+    }
+    unsafe { cuda::check((cu.memcpy2d)(&c), "copy") }
 }
 
 impl Nvenc {
@@ -395,7 +533,12 @@ impl Nvenc {
             }
             cuda::check(r, "array level")?;
         }
-        Ok(Opaque { mem, mip, array })
+        Ok(Opaque {
+            mem,
+            mip,
+            array,
+            tex: 0,
+        })
     }
 }
 
@@ -425,7 +568,12 @@ impl Backend for Nvenc {
             Key::Fd(fd) => {
                 if let Some(c) = self.cache.remove(&fd) {
                     push(self.cu);
-                    unsafe { (self.cu.unregister)(c.res) };
+                    unsafe {
+                        if c.tex.1 != 0 {
+                            (self.cu.tex_destroy)(c.tex.1);
+                        }
+                        (self.cu.unregister)(c.res)
+                    };
                     pop(self.cu);
                     self.egl.destroy(c.image);
                 }
@@ -434,6 +582,9 @@ impl Backend for Nvenc {
                 if let Some(o) = self.opaque.remove(&k) {
                     push(self.cu);
                     unsafe {
+                        if o.tex != 0 {
+                            (self.cu.tex_destroy)(o.tex);
+                        }
                         (self.cu.mipmapped_array_destroy)(o.mip);
                         (self.cu.destroy_external_memory)(o.mem);
                     }
@@ -488,6 +639,9 @@ impl Backend for Nvenc {
             if let Some(ctx) = ctx {
                 unsafe {
                     (self.cu.ctx_push)(ctx);
+                    if o.tex != 0 {
+                        (self.cu.tex_destroy)(o.tex);
+                    }
                     (self.cu.mipmapped_array_destroy)(o.mip);
                     (self.cu.destroy_external_memory)(o.mem);
                     let mut c = std::ptr::null_mut();
@@ -499,12 +653,23 @@ impl Backend for Nvenc {
             if let Some(ctx) = ctx {
                 unsafe {
                     (self.cu.ctx_push)(ctx);
+                    if c.tex.1 != 0 {
+                        (self.cu.tex_destroy)(c.tex.1);
+                    }
                     (self.cu.unregister)(c.res);
                     let mut o = std::ptr::null_mut();
                     (self.cu.ctx_pop)(&mut o);
                 }
             }
             self.egl.destroy(c.image);
+        }
+        if let Some(ctx) = ctx
+            && self.scratch.is_some()
+        {
+            unsafe { (self.cu.ctx_push)(ctx) };
+            self.free_scratch();
+            let mut o = std::ptr::null_mut();
+            unsafe { (self.cu.ctx_pop)(&mut o) };
         }
         if let Some(mut enc) = self.enc.take() {
             let _ = enc.finish(&mut |p| out(p));
@@ -523,6 +688,13 @@ impl Backend for Nvenc {
             tune: t.tune.clone(),
             cq: if t.tune == "lossless" { 0 } else { t.cq },
         }
+    }
+}
+
+impl Drop for Nvenc {
+    fn drop(&mut self) {
+        // CUDA objects go while the encoder (which holds the context) lives.
+        self.reset(&mut |_| {});
     }
 }
 
