@@ -956,6 +956,11 @@ fn run_window_inner(
     let failed_shared = shared.clone();
     let finder = mainloop.loop_().add_timer(move |_| {
         let mut w = w.borrow_mut();
+        if let Some(e) = w.state.dead.clone() {
+            fail(&failed_shared, format!("window capture: {e}"));
+            quit.quit();
+            return;
+        }
         if w.state.failed {
             // Neither buffer kind worked: stop, so the daemon records the screen.
             fail(

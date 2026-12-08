@@ -116,6 +116,9 @@ struct Slot {
     present: vk::Semaphore,
     /// Sent to the recorder and not yet released.
     out: bool,
+    /// The last copy signalled `ready` but it couldn't be exported, so it
+    /// is still signalled: remade before the slot's next copy.
+    ready_stale: bool,
     /// The image has been through a copy (layout no longer UNDEFINED).
     used: bool,
 }
@@ -156,7 +159,19 @@ pub struct DeviceCapture {
     render: (u32, u32),
     exe: String,
     tm_pipeline: Option<crate::tonemap::Pipeline>,
+    /// `present` semaphores of freed slots, with the present count and time
+    /// they were retired. A present queued before the slot was freed may
+    /// still be waiting on its semaphore (a hidden window's presents can sit
+    /// in the queue), and destroying a semaphore with a pending wait is
+    /// invalid: they're destroyed once many presents and some time later,
+    /// or with the device.
+    retired: Vec<(vk::Semaphore, u64, Instant)>,
 }
+
+/// Presents and time after which a retired `present` semaphore is no
+/// longer waited on.
+const RETIRE_PRESENTS: u64 = 120;
+const RETIRE_AFTER: Duration = Duration::from_secs(2);
 
 pub type SetLoaderData = unsafe extern "system" fn(vk::Device, *mut std::ffi::c_void) -> vk::Result;
 
@@ -208,6 +223,7 @@ impl DeviceCapture {
             render,
             exe,
             tm_pipeline: None,
+            retired: Vec::new(),
         })
     }
 
@@ -268,8 +284,9 @@ impl DeviceCapture {
         }
     }
 
-    fn free_slots(&self, d: &DeviceData, slots: Vec<Slot>) {
+    fn free_slots(&mut self, d: &DeviceData, slots: Vec<Slot>) {
         let dev = &d.fns;
+        let now = PRESENTS.load(Ordering::Relaxed);
         unsafe {
             let fences: Vec<vk::Fence> = slots.iter().map(|s| s.fence).collect();
             if !fences.is_empty() {
@@ -279,11 +296,30 @@ impl DeviceCapture {
             for s in slots {
                 dev.destroy_fence(s.fence, None);
                 dev.destroy_semaphore(s.ready, None);
-                dev.destroy_semaphore(s.present, None);
                 dev.destroy_image(s.image, None);
                 dev.free_memory(s.mem, None);
+                // A queued present may still wait on it: later.
+                if s.present != vk::Semaphore::null() {
+                    self.retired.push((s.present, now, Instant::now()));
+                }
             }
         }
+    }
+
+    /// Destroy retired `present` semaphores no present can still wait on
+    /// (`all`: the device is going, and the app has waited for it).
+    fn reap(&mut self, d: &DeviceData, all: bool) {
+        if self.retired.is_empty() {
+            return;
+        }
+        let now = PRESENTS.load(Ordering::Relaxed);
+        self.retired.retain(|&(sem, at, when)| {
+            let done = all || (now >= at + RETIRE_PRESENTS && when.elapsed() >= RETIRE_AFTER);
+            if done {
+                unsafe { d.fns.destroy_semaphore(sem, None) };
+            }
+            !done
+        });
     }
 
     pub fn destroy(&mut self, d: &DeviceData) {
@@ -297,6 +333,7 @@ impl DeviceCapture {
         if let Some(p) = self.tm_pipeline.take() {
             p.destroy(d);
         }
+        self.reap(d, true);
         unsafe {
             for (_, p) in self.pools.drain() {
                 d.fns.destroy_command_pool(p, None);
@@ -589,6 +626,7 @@ impl DeviceCapture {
                         present: vk::Semaphore::null(),
                         out: false,
                         used: false,
+                        ready_stale: false,
                     };
                     // Track it from here so a failure below frees it.
                     let r = (|| -> Result<(), vk::Result> {
@@ -715,6 +753,7 @@ impl DeviceCapture {
             return None;
         }
         let present_ns = proto::monotonic_ns();
+        self.reap(d, false);
         if !self.pump(d) {
             return None;
         }
@@ -743,6 +782,22 @@ impl DeviceCapture {
             .slots
             .iter()
             .position(|s| !s.out && unsafe { dev.get_fence_status(s.fence) }.unwrap_or(false))?;
+        if chain.slots[slot_i].ready_stale {
+            // Still signalled from a copy whose sync file wasn't exported;
+            // signalling it again would be invalid. Its copy has finished
+            // (fence above) and nothing waits on it: replace it.
+            let mut es = vk::ExportSemaphoreCreateInfo::default()
+                .handle_types(vk::ExternalSemaphoreHandleTypeFlags::SYNC_FD);
+            let fresh = unsafe {
+                dev.create_semaphore(&vk::SemaphoreCreateInfo::default().push_next(&mut es), None)
+            }
+            .ok()?;
+            let s = &mut self.chains.get_mut(&sc)?.slots[slot_i];
+            unsafe { dev.destroy_semaphore(s.ready, None) };
+            s.ready = fresh;
+            s.ready_stale = false;
+        }
+        let chain = self.chains.get(&sc)?;
         let (extent, blit, id) = (chain.extent, chain.blit, chain.id);
         let s = &chain.slots[slot_i];
         let external = if self.foreign {
@@ -944,6 +999,7 @@ impl DeviceCapture {
                 present_ns,
                 sync: sync.is_some(),
             };
+            let stale = sync.is_none();
             let fds: Vec<i32> = sync.iter().map(|f| f.as_raw_fd()).collect();
             let sent = self
                 .conn
@@ -953,6 +1009,7 @@ impl DeviceCapture {
             let s = &mut chain.slots[slot_i];
             s.used = true;
             s.out = sent;
+            s.ready_stale = stale;
             self.last_copy = Some(Instant::now());
             // The copy waited on the app's semaphores, so present waits on ours.
             Some(present_sem)

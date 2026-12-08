@@ -105,6 +105,23 @@ pub fn tracks(sources: &[crate::config::AudioSource], game_mode: bool) -> Vec<Tr
     out
 }
 
+/// The names an app's audio is matched by (lowercase).
+fn app_names(props: &spa::utils::dict::DictRef) -> Vec<String> {
+    [
+        "application.name",
+        "application.process.binary",
+        "node.name",
+    ]
+    .iter()
+    .filter_map(|k| props.get(k))
+    .map(|v| v.to_lowercase())
+    .collect()
+}
+
+/// An app's audio node, bound for its full properties: the registry leaves
+/// out the process id (and binary), which following a game's process needs.
+type Bound = HashMap<u32, (pw::node::Node, pw::node::NodeListener)>;
+
 fn is_voice_app(props: &spa::utils::dict::DictRef) -> bool {
     let fields = [
         "application.process.binary",
@@ -404,8 +421,10 @@ fn capture_time(
 
 /// Live audio capture objects; dropping this stops audio.
 pub struct Audio {
-    _core: pw::core::CoreRc,
+    // Fields drop in order: the bound nodes before the connection.
+    _bound: Rc<RefCell<Bound>>,
     _registry: Option<(pw::registry::RegistryRc, pw::registry::Listener)>,
+    _core: pw::core::CoreRc,
     _streams: Vec<(pw::stream::StreamRc, pw::stream::StreamListener<()>)>,
     encoders: Vec<Rc<RefCell<AudioEncoder>>>,
     start: Instant,
@@ -565,10 +584,13 @@ impl Audio {
             streams.push((stream, listener));
         }
 
+        let bound: Rc<RefCell<Bound>> = Rc::default();
         let registry = if specs.iter().any(|s| s.source.linked()) {
             let reg = core.get_registry_rc()?;
             let (g1, g2) = (graph.clone(), graph.clone());
             let me = std::process::id().to_string();
+            let weak = reg.downgrade();
+            let (b1, b2) = (bound.clone(), bound.clone());
             let listener = reg
                 .add_listener_local()
                 .global(move |o| {
@@ -581,25 +603,56 @@ impl Audio {
                                 // Clipfall's own player (watching a clip while recording).
                                 || props.get("application.name") == Some("clipfall-desktop");
                             if class == "Stream/Output/Audio" && !ours {
-                                let names = [
-                                    "application.name",
-                                    "application.process.binary",
-                                    "node.name",
-                                ]
-                                .iter()
-                                .filter_map(|k| props.get(k))
-                                .map(|v| v.to_lowercase())
-                                .collect();
                                 g.apps.insert(
                                     o.id,
                                     AppInfo {
                                         pid: props
                                             .get("application.process.id")
                                             .and_then(|v| v.parse().ok()),
-                                        names,
+                                        names: app_names(props),
                                         voice: is_voice_app(props),
                                     },
                                 );
+                                // Its process id comes with the node's info.
+                                if let Some(reg) = weak.upgrade()
+                                    && let Ok(node) = reg.bind::<pw::node::Node, _>(o)
+                                {
+                                    let (g3, id, me) = (g1.clone(), o.id, me.clone());
+                                    let listener = node
+                                        .add_listener_local()
+                                        .info(move |info| {
+                                            // Later infos (state changes) carry no properties.
+                                            if !info
+                                                .change_mask()
+                                                .contains(pw::node::NodeChangeMask::PROPS)
+                                            {
+                                                return;
+                                            }
+                                            let Some(p) = info.props() else { return };
+                                            let mut g = g3.borrow_mut();
+                                            let pid = p.get("application.process.id");
+                                            if pid == Some(me.as_str()) {
+                                                g.apps.remove(&id);
+                                                g.dirty = true;
+                                                return;
+                                            }
+                                            let pid = pid.and_then(|v| v.parse().ok());
+                                            let names = app_names(p);
+                                            let voice = is_voice_app(p);
+                                            let Some(app) = g.apps.get_mut(&id) else {
+                                                return;
+                                            };
+                                            if app.pid != pid
+                                                || app.names != names
+                                                || app.voice != voice
+                                            {
+                                                *app = AppInfo { pid, names, voice };
+                                                g.dirty = true;
+                                            }
+                                        })
+                                        .register();
+                                    b1.borrow_mut().insert(id, (node, listener));
+                                }
                             }
                         }
                         pw::types::ObjectType::Port => {
@@ -616,7 +669,10 @@ impl Audio {
                     }
                     g.dirty = true;
                 })
-                .global_remove(move |id| g2.borrow_mut().forget(id))
+                .global_remove(move |id| {
+                    b2.borrow_mut().remove(&id);
+                    g2.borrow_mut().forget(id);
+                })
                 .register();
             Some((reg, listener))
         } else {
@@ -625,8 +681,9 @@ impl Audio {
 
         *shared.audio_params.lock().expect("audio params") = params;
         Ok(Self {
-            _core: core,
+            _bound: bound,
             _registry: registry,
+            _core: core,
             _streams: streams,
             encoders,
             start,
@@ -797,5 +854,105 @@ mod tests {
             ..Default::default()
         });
         assert!(g.game_children.is_empty() && g.dirty);
+    }
+
+    /// Needs a running PipeWire with an app playing sound: prints each app's
+    /// audio node with the process id its bound info reports (the registry
+    /// alone leaves it out). Read-only: binds, links nothing.
+    #[test]
+    #[ignore]
+    fn app_pids_live() {
+        pw::init();
+        let ml = pw::main_loop::MainLoopRc::new(None).unwrap();
+        let ctx = pw::context::ContextRc::new(&ml, None).unwrap();
+        let core = ctx.connect_rc(None).unwrap();
+        let reg = core.get_registry_rc().unwrap();
+        let bound: Rc<RefCell<Vec<(pw::node::Node, pw::node::NodeListener)>>> = Rc::default();
+        let (weak, b) = (reg.downgrade(), bound.clone());
+        let _l = reg
+            .add_listener_local()
+            .global(move |o| {
+                let Some(props) = o.props else { return };
+                if o.type_ != pw::types::ObjectType::Node
+                    || props.get("media.class") != Some("Stream/Output/Audio")
+                {
+                    return;
+                }
+                let global_pid = props.get("application.process.id").map(str::to_string);
+                let names = app_names(props);
+                let Some(reg) = weak.upgrade() else { return };
+                let node = reg.bind::<pw::node::Node, _>(o).unwrap();
+                let l = node
+                    .add_listener_local()
+                    .info(move |info| {
+                        let pid = info.props().and_then(|p| p.get("application.process.id"));
+                        println!("{names:?}: registry pid {global_pid:?}, info pid {pid:?}");
+                    })
+                    .register();
+                b.borrow_mut().push((node, l));
+            })
+            .register();
+        let quit = ml.clone();
+        let t = ml.loop_().add_timer(move |_| quit.quit());
+        t.update_timer(Some(std::time::Duration::from_secs(1)), None);
+        ml.run();
+        assert!(!bound.borrow().is_empty(), "no app is playing sound");
+    }
+
+    /// Needs PipeWire with the game (pid in CLIPFALL_TEST_GAME_PID) playing
+    /// sound: runs the Game and Voice tracks for two seconds and prints what
+    /// the graph saw and linked. Capture only: nothing plays.
+    #[test]
+    #[ignore]
+    fn game_track_links_live() {
+        let pid: u32 = std::env::var("CLIPFALL_TEST_GAME_PID")
+            .unwrap()
+            .parse()
+            .unwrap();
+        pw::init();
+        let ml = pw::main_loop::MainLoopRc::new(None).unwrap();
+        let ctx = pw::context::ContextRc::new(&ml, None).unwrap();
+        let shared = Arc::new(Shared::new(10));
+        shared.game_audio.lock().unwrap().pid = Some(pid);
+        shared.game_audio.lock().unwrap().version = 1;
+        let specs = [Source::Game, Source::Voice]
+            .into_iter()
+            .enumerate()
+            .map(|(i, source)| TrackSpec {
+                stream: i as u8 + 1,
+                source,
+                title: format!("test {i}"),
+                apps: vec![],
+            })
+            .collect::<Vec<_>>();
+        let audio = Rc::new(Audio::start(&ctx, &specs, Instant::now(), shared).unwrap());
+        let (a1, a2) = (audio.clone(), audio.clone());
+        let t1 = ml.loop_().add_timer(move |_| a1.tick());
+        t1.update_timer(
+            Some(std::time::Duration::from_millis(250)),
+            Some(std::time::Duration::from_millis(250)),
+        );
+        let t2 = ml.loop_().add_timer(move |_| a2.relink());
+        t2.update_timer(
+            Some(std::time::Duration::from_millis(30)),
+            Some(std::time::Duration::from_millis(30)),
+        );
+        let quit = ml.clone();
+        let t = ml.loop_().add_timer(move |_| quit.quit());
+        t.update_timer(Some(std::time::Duration::from_secs(2)), None);
+        ml.run();
+        let g = audio._graph.borrow();
+        println!(
+            "game {:?}, tracks {:?}",
+            g.game.pid,
+            g.tracks.iter().map(|t| (t.0, t.2)).collect::<Vec<_>>()
+        );
+        for (id, a) in &g.apps {
+            println!(
+                "app {id}: pid {:?} names {:?} voice {}",
+                a.pid, a.names, a.voice
+            );
+        }
+        println!("ports {}, links {}", g.ports.len(), g.links.len());
     }
 }

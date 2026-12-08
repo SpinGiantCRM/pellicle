@@ -325,6 +325,9 @@ pub struct State {
     shm_only: bool,
     /// Shared memory didn't work either: give up (the caller records the screen).
     pub failed: bool,
+    /// The compositor connection broke (a protocol error, or it went
+    /// away): nothing more will arrive on it.
+    pub dead: Option<String>,
     /// Shortest time between picture requests (the recording's frame time):
     /// a faster window isn't copied more often than it's encoded.
     interval: std::time::Duration,
@@ -386,6 +389,7 @@ impl WindowCapture {
                 failures: 0,
                 shm_only: false,
                 failed: false,
+                dead: None,
                 interval: std::time::Duration::ZERO,
                 next_due: None,
                 want: false,
@@ -407,16 +411,35 @@ impl WindowCapture {
 
     /// Read and handle what arrived, then send what we queued.
     pub fn dispatch(&mut self) {
+        if self.state.dead.is_some() {
+            return;
+        }
+        let mut err = self
+            .queue
+            .dispatch_pending(&mut self.state)
+            .err()
+            .map(|e| e.to_string());
+        if let Some(guard) = self.queue.prepare_read()
+            && let Err(e) = guard.read()
+            && !matches!(&e, wayland_client::backend::WaylandError::Io(io) if io.kind() == std::io::ErrorKind::WouldBlock)
+        {
+            err.get_or_insert(e.to_string());
+        }
         if let Err(e) = self.queue.dispatch_pending(&mut self.state) {
-            tracing::warn!("window capture: {e}");
+            err.get_or_insert(e.to_string());
         }
-        if let Some(guard) = self.queue.prepare_read() {
-            let _ = guard.read();
+        if let Err(e) = self.conn.flush() {
+            err.get_or_insert(e.to_string());
         }
-        if let Err(e) = self.queue.dispatch_pending(&mut self.state) {
-            tracing::warn!("window capture: {e}");
+        if let Some(e) = self.conn.protocol_error() {
+            err = Some(format!("protocol error: {}", e.message));
         }
-        let _ = self.conn.flush();
+        // Any error here leaves the connection unusable: say so, so the
+        // recorder stops instead of buffering nothing.
+        if let Some(e) = err {
+            tracing::warn!("window capture: lost the compositor connection: {e}");
+            self.state.dead = Some(e);
+        }
     }
 
     /// Copy at most `fps` pictures a second.
@@ -833,7 +856,10 @@ impl Dispatch<session_v1::ExtImageCopyCaptureSessionV1, ()> for State {
             session_v1::Event::Stopped => {
                 tracing::info!("window capture: stopped by the compositor");
                 state.stop_session();
-                state.start_if_found(qh);
+                // Not again right away: the window is often closing, and a
+                // capture of a closed window is a protocol error that ends
+                // the connection. The once-a-second look for the window
+                // starts it again after its close has arrived.
             }
             _ => {}
         }

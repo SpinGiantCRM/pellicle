@@ -240,7 +240,11 @@ fn serve(
                     ));
                 }
                 Err(reason) => {
-                    tracing::debug!("native recorder: refused {}: {reason}", hello.exe);
+                    tracing::info!(
+                        "native recorder: refused {} (pid {}): {reason}",
+                        hello.exe,
+                        hello.pid
+                    );
                     let _ = proto::send(sock.as_raw_fd(), &Msg::Reject { reason }, &[]);
                 }
             }
