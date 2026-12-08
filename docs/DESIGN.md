@@ -243,7 +243,8 @@ broker-side hooks.
 ## Roadmap
 
 1. **Extract** (done) — Clipfall's recorder crates and Nanoleaf's capture code, without
-   history (owner's choice); build, test and lint clean in one workspace.
+   history (owner's choice); build, test and lint clean in one workspace. Clipfall
+   now records with pellicle-recorder; Nanoleaf's capture moves to pellicle-broker.
 2. **Decouple** — re-home Clipfall's config/event/audio types; make namespaces
    caller-supplied; turn Nanoleaf's helper into library calls (no
    `process::exit`, no app-crate dependency).

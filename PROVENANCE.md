@@ -7,7 +7,8 @@ owner.
 
 ## Clipfall
 
-Source: `SpinGiantCRM/Clipfall-private`, branch `master`, commit
+Source: Clipfall's development repository (published as
+[SpinGiantCRM/Clipfall](https://github.com/SpinGiantCRM/Clipfall)), branch `master`, commit
 `a22e32ee466b7f98ad8b267ee92860243f57c0b2` ("Recorder: configurable NVENC settings,
 explicit rate control, lossless (#99)").
 
@@ -36,15 +37,13 @@ Changes made while copying:
   variable, the `clipfall-app` socket and policy paths, protocol version 3, and the
   PipeWire stream/thread names.
 
-Clipfall's recorder changes land in Clipfall first until Clipfall switches to
-pellicle; `scripts/sync-from-clipfall.sh` brings them across. Since 62f069c the
-recorder's screen stream is a pellicle-capture stream (`ScreenSink` in
-`capture.rs`): Clipfall patches to its old `screen_stream`, `format_pod`,
-`modifier_prop` or MemFd mapping won't apply and need porting by hand.
+Clipfall's recorder changes were brought across until Clipfall master 038b5ad.
+Since then (December 2026) Clipfall depends on pellicle, its own copies of these
+crates are gone, and recorder work happens here.
 
 ## Nanoleaf Screen Mirror
 
-Source: `SpinGiantCRM/Nanoleaf-Screen-Mirror-for-KDE`, branch
+Source: [SpinGiantCRM/Nanoleaf-Screen-Mirror-for-KDE](https://github.com/SpinGiantCRM/Nanoleaf-Screen-Mirror-for-KDE), development branch
 `perf/game-capture-cost`, commit `0ae29f2862be8aac749c1702e24afa7eaff05d66`
 ("Prefer a live Hyprland session over a KWin bus name").
 

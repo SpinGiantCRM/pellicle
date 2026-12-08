@@ -10,11 +10,11 @@ shared by several paths, with almost nothing lost. That is the idea here. Today,
 each app that captures your screen makes the compositor draw its own copy of every
 frame; with pellicle, apps that want the same picture share one.
 
-> Status: early. The code is being brought over from
-> [Clipfall](https://github.com/SpinGiantCRM/Clipfall) (replay clips) and the
-> Nanoleaf screen mirror, which will both run on pellicle. Shared streams are the
-> first new feature. See [the design](docs/DESIGN.md) and
-> [where the code came from](PROVENANCE.md).
+> Status: 0.1, early. [Clipfall](https://github.com/SpinGiantCRM/Clipfall)
+> (replay clips) records with pellicle, and the
+> [Nanoleaf screen mirror](https://github.com/SpinGiantCRM/Nanoleaf-Screen-Mirror-for-KDE)
+> is moving its capture onto it. APIs can still change between minor versions.
+> See [the design](docs/DESIGN.md) and [where the code came from](PROVENANCE.md).
 
 ## Crates
 
@@ -36,9 +36,12 @@ Linux with a Wayland compositor and xdg-desktop-portal, PipeWire 0.3.65+, the FF
 libraries (libavcodec/libavformat) for recording, and an NVIDIA (NVENC) or AMD/Intel
 (VA-API) GPU. Rust 1.95 or newer.
 
-The code it came from ran on Hyprland 0.57 with xdg-desktop-portal-hyprland 1.5
-(Clipfall, Nanoleaf) and KDE Plasma 6.7/6.8 (Nanoleaf). pellicle's own builds have
-not had a live desktop run yet.
+Tested live on Hyprland 0.57 with xdg-desktop-portal-hyprland 1.5 and on KDE
+Plasma 6.7/6.8 (screen capture). Other compositors work where their portal does;
+what pellicle knows about each one is in [the quirk table](docs/QUIRKS.md).
+
+No CUDA toolkit is needed: the NVENC path loads the driver's `libcuda.so.1` at run
+time, and its one kernel ships as PTX (`crates/pellicle-recorder/cuda/`).
 
 ## Building
 
@@ -52,7 +55,17 @@ cargo test --workspace
 
 GPU and live-desktop tests are `#[ignore]`d; each says how to run it. Live screen
 tests never open the screen picker by themselves: give them a portal grant made with
-a person present.
+a person present. Tests that start gamescope must run without a terminal attached
+(`< /dev/null`, in the background), or job control stops them.
+
+pellicle ships no configuration: no quirk overrides, no pre-approved apps and no
+saved screen-sharing grants. Apps choose their own token folder, names and
+settings; users add overrides in `~/.config/pellicle/` if they want them.
+
+## Contributing and security
+
+See [CONTRIBUTING.md](CONTRIBUTING.md). Report security problems privately, as
+described in [SECURITY.md](SECURITY.md).
 
 ## Licence
 

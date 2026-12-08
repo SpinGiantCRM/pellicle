@@ -306,7 +306,7 @@ pub(crate) fn gl_proc(lib: Lib, name: &CStr) -> *mut c_void {
 /// caller's return address (the next object; the caller's own local scope),
 /// so those jump straight to the real `dlsym` with the caller's frame
 /// untouched. Lookups in a library handle (how GLFW, SDL and LWJGL find the
-/// swap) go through [`dlsym_impl`]. `RTLD_DEFAULT` lookups of the hooked
+/// swap) go through `dlsym_impl`. `RTLD_DEFAULT` lookups of the hooked
 /// names find this library's exports anyway.
 #[cfg(target_arch = "x86_64")]
 #[unsafe(naked)]

@@ -1877,14 +1877,29 @@ pub(crate) mod tests {
             .join(name)
     }
 
-    /// `CLIPFALL_TEST_E2E_DRIVER=radeon` picks the AMD iGPU, else NVIDIA.
+    /// The render node the e2e game runs on: the first AMD GPU with
+    /// `CLIPFALL_TEST_E2E_DRIVER=radeon`, else the first NVIDIA GPU (by PCI
+    /// vendor in sysfs, so node numbering doesn't matter).
     fn e2e_node() -> (&'static str, bool) {
         let radeon = std::env::var("CLIPFALL_TEST_E2E_DRIVER").is_ok_and(|v| v == "radeon");
-        if radeon {
-            ("/dev/dri/renderD129", true)
-        } else {
-            ("/dev/dri/renderD128", false)
-        }
+        let want = if radeon { "0x1002" } else { "0x10de" };
+        let mut nodes: Vec<String> = std::fs::read_dir("/sys/class/drm")
+            .expect("/sys/class/drm")
+            .filter_map(|e| e.ok()?.file_name().into_string().ok())
+            .filter(|n| n.starts_with("renderD"))
+            .filter(|n| {
+                std::fs::read_to_string(format!("/sys/class/drm/{n}/device/vendor"))
+                    .is_ok_and(|v| v.trim() == want)
+            })
+            .collect();
+        nodes.sort();
+        let node = nodes
+            .first()
+            .unwrap_or_else(|| panic!("no render node with PCI vendor {want}"));
+        (
+            Box::leak(format!("/dev/dri/{node}").into_boxed_str()),
+            radeon,
+        )
     }
 
     /// The real layer, in vkgears under headless gamescope, into a real

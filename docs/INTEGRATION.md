@@ -1,17 +1,14 @@
 # Using pellicle from an app
 
-pellicle is consumed as a git dependency pinned to a tag or commit (it is not on
-crates.io yet). Builds work with `--locked --offline` once `cargo fetch --locked`
+pellicle is consumed as a git dependency pinned to a release tag or commit (it is
+not on crates.io yet). Builds work with `--locked --offline` once `cargo fetch --locked`
 has run, and need Rust 1.95 or newer.
 
 ```toml
 [dependencies]
-pellicle-capture = { git = "https://github.com/SpinGiantCRM/pellicle", rev = "<commit>" }
-pellicle-broker  = { git = "https://github.com/SpinGiantCRM/pellicle", rev = "<commit>" }
+pellicle-capture = { git = "https://github.com/SpinGiantCRM/pellicle", tag = "v0.1.0" }
+pellicle-broker  = { git = "https://github.com/SpinGiantCRM/pellicle", tag = "v0.1.0" }
 ```
-
-The repository is private for now: CI and packaging need read access (a deploy
-key or token) until it is opened up.
 
 ## Screen capture without sharing (`pellicle-capture`)
 
@@ -108,12 +105,8 @@ options keep working; packaging copies `libclipfall_vklayer.so`,
 `libclipfall_glcap.so` and `clipfall-gl` from pellicle's build instead.
 `restart_needed` stays in Clipfall (it decides on Clipfall's settings).
 
-Until Clipfall switches, recorder changes keep landing in Clipfall;
-`scripts/sync-from-clipfall.sh` brings them across.
-
-pellicle's recorder now differs from Clipfall's: NVENC takes NV12 from a CUDA
-kernel (`cuda/nv12.cu`, BT.709 limited, the VA-API shader's maths) instead of
-BGRA, which cuts the encoder's VRAM at 4K with lookahead 8 from 811 MiB to
-about 577 MiB. A sync touching `encoder.rs`, `backend.rs` or `cuda.rs` needs a
-hand merge; switching Clipfall over to pellicle-recorder ends the syncs.
-Measure with `cargo test -p pellicle-recorder --release vram_probe -- --ignored --nocapture`.
+On NVIDIA, NVENC takes NV12 converted by a small CUDA kernel (`cuda/nv12.cu`,
+BT.709 limited range, the same maths as the VA-API shader); if the kernel can't
+load, NVENC gets BGRA as before. At 4K with lookahead 8 this keeps the encoder at
+about 577 MiB of VRAM instead of 811 MiB. Measure on your own GPU with
+`cargo test -p pellicle-recorder --release vram_probe -- --ignored --nocapture`.
